@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: 1.11.0
+
+      - name: Check HCL formatting
+        run: tofu fmt -check -recursive
+
+      - name: Validate modules and examples
+        run: |
+          set -eu
+          for dir in modules/edge-static-app modules/edge-worker-app modules/edge-sqlite-app examples/static-app examples/worker-app examples/sqlite-app; do
+            echo "=== Validating $dir ==="
+            (cd "$dir" && tofu init -backend=false && tofu validate)
+          done
+
+      - name: Validate starter template JSON and build helper syntax
+        run: |
+          set -eu
+          node -e 'JSON.parse(require("node:fs").readFileSync("templates/starter-edge-app/.well-known/takosumi.json", "utf8"))'
+          node -e 'JSON.parse(require("node:fs").readFileSync("templates/starter-edge-app/.well-known/tcs.json", "utf8"))'
+          node --check templates/starter-edge-app/scripts/build-and-pin.mjs
+          node --check templates/starter-edge-app/src/worker.mjs

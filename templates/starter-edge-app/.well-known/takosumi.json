@@ -1,0 +1,136 @@
+{
+  "apiVersion": "takosumi.com/v2.6",
+  "kind": "Repository",
+  "install": {
+    "modules": {
+      "deploy/takoform-edge-v1": {
+        "inputs": [
+          {
+            "name": "project_name",
+            "source": {
+              "kind": "capsule_name"
+            },
+            "role": "service_name",
+            "type": "string",
+            "format": "subdomain",
+            "label": {
+              "en": "App name",
+              "ja": "アプリ名"
+            },
+            "helper": {
+              "en": "Unique name for this app in your workspace.",
+              "ja": "ワークスペース内で使うアプリの名前です。"
+            },
+            "advanced": true
+          },
+          {
+            "name": "app_title",
+            "source": {
+              "kind": "user"
+            },
+            "type": "string",
+            "required": false,
+            "label": {
+              "en": "App title",
+              "ja": "アプリタイトル"
+            },
+            "helper": {
+              "en": "Display heading shown in the starter app UI.",
+              "ja": "スターターアプリの画面に表示されるタイトルです。"
+            }
+          },
+          {
+            "name": "worker_manifest_url",
+            "source": {
+              "kind": "module_default"
+            },
+            "type": "string",
+            "format": "url",
+            "label": {
+              "en": "Worker manifest URL",
+              "ja": "WorkerマニフェストURL"
+            },
+            "advanced": true
+          },
+          {
+            "name": "worker_manifest_sha256",
+            "source": {
+              "kind": "module_default"
+            },
+            "type": "string",
+            "label": {
+              "en": "Worker manifest SHA-256",
+              "ja": "WorkerマニフェストSHA-256"
+            },
+            "advanced": true
+          },
+          {
+            "name": "schema_manifest_url",
+            "source": {
+              "kind": "module_default"
+            },
+            "type": "string",
+            "format": "url",
+            "label": {
+              "en": "SQLite schema manifest URL",
+              "ja": "SQLiteスキーママニフェストURL"
+            },
+            "advanced": true
+          },
+          {
+            "name": "schema_manifest_sha256",
+            "source": {
+              "kind": "module_default"
+            },
+            "type": "string",
+            "label": {
+              "en": "SQLite schema manifest SHA-256",
+              "ja": "SQLiteスキーママニフェストSHA-256"
+            },
+            "advanced": true
+          }
+        ],
+        "interfaces": [
+          {
+            "key": "launcher",
+            "name": "starter-edge-app.launcher",
+            "spec": {
+              "type": "interface.ui.surface",
+              "version": "1",
+              "document": {
+                "launcher": true,
+                "display": {
+                  "title": "Starter Edge App"
+                }
+              },
+              "inputs": {
+                "url": {
+                  "source": "output",
+                  "outputName": "launch_url",
+                  "outputType": "url"
+                }
+              },
+              "access": {
+                "visibility": "workspace"
+              }
+            },
+            "bindingRequests": [
+              {
+                "key": "installer",
+                "subject": {
+                  "source": "installing_principal"
+                },
+                "permissions": [
+                  "ui.open"
+                ],
+                "delivery": {
+                  "type": "none"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

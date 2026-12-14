@@ -2,6 +2,8 @@
 
 Reusable OpenTofu modules, a zero-dependency **`create-takosumi-app`** scaffold CLI, and a reusable **`verify-edge-app`** GitHub Action for building and publishing portable **Edge Forms `1.0.0`** applications onto any **Takoform v1** (`takoform.com/v1`) Host (including Takoserver and Takosumi workspaces) using [`takos-inc/edge`](https://search.opentofu.org/provider/takos-inc/edge/latest).
 
+> **New here?** Follow the **[End-to-End Developer Guide: Pure-Edge SQLite + MCP App](docs/end-to-end-mcp-app-guide.md)** to scaffold with `create-takosumi-app`, wire `@takos-inc/edge-kit@v0.1.0`, test locally with `takosumi-dev-server` (`bun run mcp:smoke`), verify in CI with `verify-edge-app@v0.2.0`, publish to Takosumi Store, and invoke your tools from `takos`.
+
 Every module enforces Takoform's zero-downtime deployment invariants by default:
 
 - **Content-addressed resource names** on every rotatable artifact and version (`edge_worker_bundle`, `edge_worker_version`, `edge_static_asset_bundle`, `edge_sqlite_migration_set`, `edge_sqlite_migration_application`).
@@ -33,13 +35,17 @@ node bin/create-takosumi-app.mjs my-app --template sqlite-mcp --dir ./my-app
 
 Every scaffolded repository vendors the selected OpenTofu module locally under `deploy/takoform-edge-v1/modules/` (matching Takosumi's local-module repository discovery contract) along with `.well-known/takosumi.json`, `.well-known/tcs.json`, a `safeSvg`-compliant icon, a multi-platform `.terraform.lock.hcl`, `scripts/build-and-pin.mjs`, and a CI workflow calling `verify-edge-app`.
 
-## Verify Any Edge App in 5 Lines (`verify-edge-app`)
+## Verify Any Edge App in CI (`verify-edge-app`)
 
 Add the reusable composite GitHub Action to `.github/workflows/ci.yml` in any 1st- or 3rd-party Takosumi Edge app repository:
 
 ```yaml
 name: CI
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
 permissions:
   contents: read
 jobs:
@@ -48,6 +54,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: takos-inc/takoform-edge-modules/actions/verify-edge-app@v0.2.0
+        with:
+          require-pinned: ${{ startsWith(github.ref, 'refs/tags/v') }}
 ```
 
 ### Action Inputs
@@ -59,7 +67,7 @@ jobs:
 | `run-tofu-validate` | `"true"` | Run `tofu fmt -check -recursive`, `tofu init -backend=false -lockfile=readonly`, and `tofu validate`. |
 | `tofu-version` | `"1.11.0"` | OpenTofu version installed when `run-tofu-validate` is `"true"`. |
 | `allow-unpinned` | `"false"` | Allow non-pinned or local URLs in `artifacts/*-manifest.json` during pre-pin development. |
-| `require-pinned` | `"false"` | Release mode (e.g., on `v*` tags): require every declared `*_manifest_url`/`*_manifest_sha256` default and `artifacts/*-manifest.json` to exist and be pinned. |
+| `require-pinned` | `"false"` | Release mode (e.g., on `v*` tags): require `artifacts/*-manifest.json` files to exist and validate that present `*_manifest_url`/`*_manifest_sha256` defaults use immutable 40-hex `raw.githubusercontent.com` URLs and match the committed manifest SHA-256 digests. |
 
 ### What `verify-edge-app` Checks
 
@@ -85,8 +93,8 @@ All `v0.1.0` module interfaces and outputs remain 100% backwards-compatible in `
 | Module | Resources | Compute & Storage | Best For |
 | --- | ---: | --- | --- |
 | [`modules/edge-static-app`](modules/edge-static-app) | 5 | Static-only `WorkerVersion` (`handlers = []`, 0 scripts) | SPAs, static docs, client-side tools (Excalidraw, editors, dashboards) |
-| [`modules/edge-worker-app`](modules/edge-worker-app) | 6+ | `ModuleWorker` + optional Static Assets, KV, ObjectBucket, Cron, Write-Only secrets | APIs, webhooks, BFFs, proxies, stateless web apps |
-| [`modules/edge-sqlite-app`](modules/edge-sqlite-app) | 9+ | `ModuleWorker` + `SQLiteDatabase` + atomic `SQLiteMigrationApplication` + optional Assets, KV, Bucket, Cron, Write-Only secrets | Full-stack apps, personal workspaces, MCP-enabled tools |
+| [`modules/edge-worker-app`](modules/edge-worker-app) | 5+ | `ModuleWorker` + optional Static Assets, KV, ObjectBucket, Cron, Write-Only secrets | APIs, webhooks, BFFs, proxies, stateless web apps |
+| [`modules/edge-sqlite-app`](modules/edge-sqlite-app) | 8+ | `ModuleWorker` + `SQLiteDatabase` + atomic `SQLiteMigrationApplication` + optional Assets, KV, Bucket, Cron, Write-Only secrets | Full-stack apps, personal workspaces, MCP-enabled tools |
 
 > **Takosumi repository note:** For standalone OpenTofu usage you can reference these modules via `git::https://github.com/takos-inc/takoform-edge-modules.git//modules/<name>?ref=v0.2.0`. For repositories installed through Takosumi's Git discovery parser, vendor the selected module locally (as `create-takosumi-app` does automatically under `deploy/takoform-edge-v1/modules/`).
 
@@ -162,11 +170,12 @@ output "launch_url" { value = module.app.launch_url }
 ## Local Testing & Edge Auth
 
 - **Local OIDC & MCP control-plane simulator:** Run [`takosumi-dev-server`](https://github.com/takos-inc/takosumi-dev-server) (`http://127.0.0.1:8792`) to test OIDC Authorization Code + PKCE login, workspace/capsule fixtures, and short-lived MCP invocation tokens without a live Takosumi Workspace.
-- **Production Edge auth & MCP toolkit:** Use [`@takos-inc/edge-kit`](https://github.com/takos-inc/edge-kit) in your Worker to verify Takosumi Workspace OIDC/JWT sessions, serve RFC 9728 OAuth protected-resource metadata, and guard Streamable-HTTP MCP (`2025-11-25`) endpoints with zero Node/Bun runtime dependencies (bundle dependencies into your Worker ESM entrypoint before staging).
+- **Production Edge auth & MCP toolkit:** Use [`@takos-inc/edge-kit`](https://github.com/takos-inc/edge-kit) (`v0.1.0`) in your Worker to verify opaque Takosumi Interface OAuth tokens (`taksrv_*` via `/oauth/userinfo`), serve RFC 9728 OAuth protected-resource metadata, and guard Streamable-HTTP MCP (`2025-11-25`) endpoints with zero Node/Bun runtime dependencies (bundle dependencies into your Worker ESM entrypoint before staging).
 
 ## Publish Your App to Takosumi Store
 
-- **Guide:** [`docs/publish-in-5-minutes.md`](docs/publish-in-5-minutes.md) — scaffold with `create-takosumi-app`, test locally with `takosumi-dev-server` & `@takos-inc/edge-kit`, pin immutable artifacts in 3 commits, verify with `verify-edge-app@v0.2.0`, and cut a SemVer release.
+- **End-to-End MCP Developer Guide:** [`docs/end-to-end-mcp-app-guide.md`](docs/end-to-end-mcp-app-guide.md) — full runnable tutorial from `create-takosumi-app --template sqlite-mcp` and `@takos-inc/edge-kit@v0.1.0` through `takosumi-dev-server` (`taksrv_dev_*` + `bun run mcp:smoke`), 3-commit SHA pinning + `verify-edge-app@v0.2.0` CI, Takosumi Store (TCS 2.0) submission, and tool invocation in `takos`.
+- **5-Minute Quickstart:** [`docs/publish-in-5-minutes.md`](docs/publish-in-5-minutes.md) — fast-path reference for `static`, `worker`, and `sqlite-mcp` templates, 3-commit artifact pinning, and SemVer tagging.
 - **Starter Skeleton:** [`templates/starter-edge-app`](templates/starter-edge-app) — minimal full-stack SQLite Worker skeleton with manifests and `scripts/build-and-pin.mjs`.
 - **Examples:** [`examples/static-app`](examples/static-app), [`examples/worker-app`](examples/worker-app), [`examples/sqlite-app`](examples/sqlite-app).
 

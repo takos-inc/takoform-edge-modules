@@ -1,0 +1,32 @@
+{
+  "name": "@takos-inc/takoform-edge-modules",
+  "version": "0.2.0",
+  "description": "Reusable OpenTofu modules, Edge app verifier, and create-takosumi-app scaffold CLI for Takoform Edge Forms 1.0.0 and Takosumi Store",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/takos-inc/takoform-edge-modules.git"
+  },
+  "homepage": "https://github.com/takos-inc/takoform-edge-modules#readme",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "create-takosumi-app": "./bin/create-takosumi-app.mjs"
+  },
+  "files": [
+    "bin/",
+    "scripts/",
+    "actions/",
+    "modules/",
+    "templates/",
+    "docs/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "verify:starter": "node scripts/verify-edge-app.mjs templates/starter-edge-app"
+  }
+}

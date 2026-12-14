@@ -1,42 +1,73 @@
 # Publish Your App to Takosumi Store in 5 Minutes
 
-This guide walks through packaging any static web app or portable Edge 1.0 Worker so anyone can install it into their own Takosumi Workspace with a single click—using immutable content-addressed artifacts, zero lock-in, and zero idle compute cost.
+This guide walks through scaffolding, testing, verifying, and publishing any static web app or portable Edge 1.0 Worker so anyone can install it into their own Takosumi Workspace with a single click—using immutable content-addressed artifacts, zero lock-in, and zero idle compute cost.
 
 ## Prerequisites
 
 - **OpenTofu `>= 1.11.0`** (`tofu version`)
-- **Node.js `>= 20`** or **Bun `>= 1.2`** (for the zero-dependency pin script)
+- **Node.js `>= 22`** or **Bun `>= 1.2`** (for `create-takosumi-app`, `verify-edge-app`, and `build-and-pin.mjs`)
 - A public Git repository on GitHub (MIT / Apache-2.0 / BSD or compatible license for Store distribution)
 
-## Step 1: Pick the Right Module (30 seconds)
+## Step 1: Scaffold Your App (30 seconds)
 
-Create `deploy/takoform-edge-v1/` in your repository and select one of the three modules from `takos-inc/takoform-edge-modules`:
+Pick the template that matches your architecture and run `create-takosumi-app`:
 
-| App Type | Module | What You Build |
-| --- | --- | --- |
-| Static SPA / HTML+CSS+JS (no backend) | `edge-static-app` | Static `dist/` directory (`<= 512` files). Runs with `handlers = []` (0 Worker scripts). |
-| API / Proxy / Stateless Worker (+ optional UI, KV, Bucket) | `edge-worker-app` | Single bundled ES module `index.mjs` (+ optional static `dist/`). |
-| Full-stack app with persistent relational data | `edge-sqlite-app` | Bundled ES module `index.mjs` + ordered SQL files `migrations/0001_*.sql` (+ optional static `dist/`). |
+| App Type | Template | Vendored Module | What You Get |
+| --- | --- | --- | --- |
+| Static SPA / HTML+CSS+JS (no backend) | `static` | `edge-static-app` | Static `public/` starter (`<= 512` files). Runs with `handlers = []` (0 Worker scripts). |
+| API / Proxy / Stateless Worker (+ UI) | `worker` | `edge-worker-app` | Pure Web-Standard `src/worker.mjs` + static UI + optional KV, Bucket, Cron, Write-Only secrets. |
+| Full-stack app with SQLite + MCP | `sqlite-mcp` | `edge-sqlite-app` | Pure-Edge `src/worker.mjs` + ordered SQL migration + Streamable-HTTP MCP (`2025-11-25`) + static UI. |
 
-Copy the starter skeleton from [`templates/starter-edge-app`](../templates/starter-edge-app) or drop in `deploy/takoform-edge-v1/main.tf`, `variables.tf`, and `outputs.tf` calling your chosen module pinned to `?ref=v0.1.0`.
+```sh
+npx --yes github:takos-inc/takoform-edge-modules#v0.2.0 my-app --template sqlite-mcp
+cd my-app
+git init -b main
+```
 
-> **Portable Worker API rule:** Workers must use standard Web APIs (`fetch`, `Request`, `Response`, `crypto.subtle`) and Edge Forms 1.0.0 bindings (`env.DB.query` / `env.DB.execute` / `env.DB.transaction`, `env.KV.get` / `put`, `env.BUCKET.get` / `put`). Do not import vendor-specific runtime modules.
+Every scaffolded repository comes pre-configured with:
 
-## Step 2: Build and Pin Artifacts in 3 Immutable Commits (2 minutes)
+- `deploy/takoform-edge-v1/` with the chosen Edge module **vendored locally** under `deploy/takoform-edge-v1/modules/` (required by Takosumi's local-module repository discovery parser) plus a multi-platform `.terraform.lock.hcl`
+- `.well-known/takosumi.json` (`takosumi.com/v2.6`) and `.well-known/tcs.json` (`tcs.repo/v1`)
+- A `safeSvg`-compliant icon at `public/icon.svg`
+- `scripts/build-and-pin.mjs` for the 3-commit immutable pinning workflow
+- `.github/workflows/ci.yml` invoking `takos-inc/takoform-edge-modules/actions/verify-edge-app@v0.2.0` (automatically enforcing `require-pinned: true` on `v*` tags)
+
+> **Portable Worker API rule:** Workers must use standard Web APIs (`fetch`, `Request`, `Response`, `crypto.subtle`) and Edge Forms 1.0.0 bindings (`env.DB.query` / `env.DB.execute` / `env.DB.transaction`, `env.KV.get` / `put`, `env.BUCKET.get` / `put`). Static assets are served by the Edge Host via `WorkerVersion` Host-managed lookup rules (with `run_worker_first = true` and `not_found_handling = "none"`, returning HTTP `404` on `GET`/`HEAD` lets the Host serve matching static files while preserving JSON `404`s for unknown `/api/*` routes). Never import `node:*` or `bun:*` modules—`verify-edge-app` enforces this automatically.
+
+## Step 2: Develop & Test Locally with OIDC and MCP (1 minute)
+
+For apps that authenticate workspace members or expose a Streamable-HTTP MCP (`2025-11-25`) server:
+
+1. **Add [`@takos-inc/edge-kit`](https://github.com/takos-inc/edge-kit)** to your Worker for pure-Edge Takosumi Workspace OIDC/JWT verification, RFC 9728 OAuth protected-resource metadata (`/.well-known/oauth-protected-resource`), and MCP bearer-token guards without any Node.js or Bun dependencies.
+   - Because Edge `ModuleWorker/1.0.0` bundles do not resolve `node_modules` at runtime, bundle any external npm packages into a single ESM file before staging (for example: `bun build src/worker.mjs --target=browser --format=esm --outfile=dist/worker.mjs`, then pass `--worker dist/worker.mjs` to `build-and-pin.mjs stage`).
+2. **Run [`takosumi-dev-server`](https://github.com/takos-inc/takosumi-dev-server)** locally to simulate the Takosumi OIDC issuer and Workspace API on loopback (`http://127.0.0.1:8792`):
+
+   ```sh
+   git clone https://github.com/takos-inc/takosumi-dev-server.git
+   cd takosumi-dev-server
+   bun install && bun run dev
+   ```
+
+   Point your local Worker environment at `OIDC_ISSUER_URL=http://127.0.0.1:8792` (bootstrap token: `takosumi-dev-token`, principal: `developer@local.test`, workspace: `ws_local`) to test browser login (Authorization Code + PKCE S256) and short-lived MCP invocation tokens end-to-end before deploying.
+
+## Step 3: Build and Pin Artifacts in 3 Immutable Commits (2 minutes)
 
 Takoform v1 Hosts verify every artifact by fetching a direct HTTP 200 JSON manifest (zero redirects, `identity` encoding) whose exact bytes match `sha256`. Because a Git commit hash depends on the files inside it, immutable pinning uses **3 small commits**:
 
-1. **Commit 1 — Stage raw payload files** (built Worker, static assets, SQL migrations):
+1. **Commit 1 — Stage payload files and commit the complete repository**:
 
    ```sh
    # Static-only app:
-   node scripts/build-and-pin.mjs stage --assets dist
+   node scripts/build-and-pin.mjs stage --assets public
 
-   # Worker + SQLite app:
-   node scripts/build-and-pin.mjs stage --worker dist/worker.mjs --assets dist/client --migrations migrations
+   # Worker + static UI app (use dist/worker.mjs if bundled with external deps):
+   node scripts/build-and-pin.mjs stage --worker src/worker.mjs --assets public
 
-   git add deploy/takoform-edge-v1/artifacts
-   git commit -m "build: stage edge artifacts"
+   # Full-stack SQLite + MCP app:
+   node scripts/build-and-pin.mjs stage --worker src/worker.mjs --assets public --migrations migrations
+
+   git add -A
+   git commit -m "build: initial app and edge artifacts"
    ```
 
 2. **Commit 2 — Generate immutable JSON manifests referencing Commit 1's SHA**:
@@ -49,7 +80,7 @@ Takoform v1 Hosts verify every artifact by fetching a direct HTTP 200 JSON manif
    git commit -m "build: pin edge manifests"
    ```
 
-   Every file entry in `worker-manifest.json`, `assets-manifest.json`, and `schema-manifest.json` now points to `https://raw.githubusercontent.com/OWNER/REPO/<PAYLOAD_SHA>/...` with its verified SHA-256 digest.
+   Every entry in `worker-manifest.json`, `assets-manifest.json`, and `schema-manifest.json` now points to `https://raw.githubusercontent.com/OWNER/REPO/<PAYLOAD_SHA>/...` with spec-compliant parameterless media types and verified SHA-256 digests.
 
 3. **Commit 3 — Pin Commit 2's manifest URLs and digests in `variables.tf`**:
 
@@ -61,152 +92,82 @@ Takoform v1 Hosts verify every artifact by fetching a direct HTTP 200 JSON manif
    git commit -m "release: pin manifest defaults"
    ```
 
-Why 3 commits? Every URL in `variables.tf` resolves to an immutable Git commit SHA on `raw.githubusercontent.com` (direct HTTP 200, zero redirects), and every byte from `variables.tf` down to individual JS/SQL/HTML files is cryptographically anchored by SHA-256.
+Why 3 commits? Every URL in `variables.tf` resolves to an immutable 40-character Git commit SHA on `raw.githubusercontent.com` (direct HTTP 200, zero redirects), and every byte from `variables.tf` down to individual JS/SQL/HTML files is cryptographically anchored by SHA-256.
 
-## Step 3: Declare `.well-known/takosumi.json` and `.well-known/tcs.json` (1 minute)
+## Step 4: Verify Automatically in CI and Locally (1 minute)
 
-Takosumi reads two JSON files at the root of your repository:
+### 5-Line GitHub Action (`verify-edge-app@v0.2.0`)
 
-### `.well-known/takosumi.json` (Install Contract)
+Every scaffolded repo already includes a workflow in `.github/workflows/ci.yml` (or drop this into any existing Edge app repo):
 
-Declares which OpenTofu module to install (`deploy/takoform-edge-v1`), how Workspace inputs map to OpenTofu variables, and which output provides the launcher URL (`launch_url`):
-
-```json
-{
-  "apiVersion": "takosumi.com/v2.6",
-  "kind": "Repository",
-  "install": {
-    "modules": {
-      "deploy/takoform-edge-v1": {
-        "inputs": [
-          {
-            "name": "project_name",
-            "source": { "kind": "capsule_name" },
-            "role": "service_name",
-            "type": "string",
-            "format": "subdomain",
-            "label": { "en": "App name", "ja": "アプリ名" },
-            "advanced": true
-          },
-          {
-            "name": "assets_manifest_url",
-            "source": { "kind": "module_default" },
-            "type": "string",
-            "format": "url",
-            "label": { "en": "Static assets manifest URL", "ja": "静的アセットマニフェストURL" },
-            "advanced": true
-          },
-          {
-            "name": "assets_manifest_sha256",
-            "source": { "kind": "module_default" },
-            "type": "string",
-            "label": { "en": "Static assets manifest SHA-256", "ja": "静的アセットマニフェストSHA-256" },
-            "advanced": true
-          }
-        ],
-        "interfaces": [
-          {
-            "key": "launcher",
-            "name": "my-app.launcher",
-            "spec": {
-              "type": "interface.ui.surface",
-              "version": "1",
-              "document": {
-                "launcher": true,
-                "display": { "title": "My App" }
-              },
-              "inputs": {
-                "url": {
-                  "source": "output",
-                  "outputName": "launch_url",
-                  "outputType": "url"
-                }
-              },
-              "access": { "visibility": "workspace" }
-            },
-            "bindingRequests": [
-              {
-                "key": "installer",
-                "subject": { "source": "installing_principal" },
-                "permissions": ["ui.open"],
-                "delivery": { "type": "none" }
-              }
-            ]
-          }
-        ]
-      }
-    }
-  }
-}
+```yaml
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: takos-inc/takoform-edge-modules/actions/verify-edge-app@v0.2.0
 ```
 
-For `edge-worker-app` or `edge-sqlite-app`, add the corresponding `module_default` inputs (`worker_manifest_url`, `worker_manifest_sha256`, `schema_manifest_url`, `schema_manifest_sha256`) and any user-facing `source: { "kind": "user" }` inputs (marking secret inputs with `"secret": true`).
+The action checks:
 
-### `.well-known/tcs.json` (Store Listing Metadata)
+- **`.well-known/takosumi.json`** (`apiVersion: "takosumi.com/v2.6"`, declared `modulePath`, every interface `outputName` exists as a non-sensitive, non-ephemeral `output` in `deploy/takoform-edge-v1/`).
+- **`.well-known/tcs.json`** (`schemaVersion: "tcs.repo/v1"`, `provider: "edge"`, bilingual `en`/`ja` `name` & `description`, local `iconUrl <= 512 KiB`, and `safeSvg` checks matching `takosumi-store` for `.svg` icons—no `<script>`, `<style>`, `<use>`, `<foreignObject>`, `on*=`, `href=`, or `style=`).
+- **`deploy/takoform-edge-v1/`** (`.terraform.lock.hcl` present, `create_before_destroy = true` on every rotatable Edge resource, zero `timestamp()`/`uuid()`/`plantimestamp()` calls, read-only `tofu fmt -check -recursive`, and `tofu init -backend=false -lockfile=readonly && tofu validate`).
+- **Artifact caps, purity & pin consistency** (`<= 512` files, `<= 16 MiB/file`, `<= 128 MiB` total, zero `node:*`/`bun:*` imports in `artifacts/worker/`, bundle-specific media types, valid pinned manifests `<= 1 MiB`, and `variables.tf` defaults matching manifest SHA-256 digests).
 
-```json
-{
-  "schemaVersion": "tcs.repo/v1",
-  "id": "my-app",
-  "modulePath": "deploy/takoform-edge-v1",
-  "kind": "worker",
-  "surface": "service",
-  "provider": "edge",
-  "category": "productivity",
-  "tags": ["productivity", "edge"],
-  "suggestedName": "my-app",
-  "name": { "en": "My App", "ja": "My App" },
-  "description": {
-    "en": "Short description of what the app does.",
-    "ja": "アプリの簡潔な説明。"
-  },
-  "badge": { "en": "Edge", "ja": "Edge完結" },
-  "iconUrl": "public/icon-512.png"
-}
-```
-
-Ensure `iconUrl` points to a real committed PNG/SVG asset in your repository.
-
-## Step 4: Validate Locally with OpenTofu (30 seconds)
-
-Verify formatting, provider resolution, and HCL types before tagging:
+Run the same check locally before pushing:
 
 ```sh
-cd deploy/takoform-edge-v1
-tofu fmt -check
-tofu init -backend=false
-tofu validate
+node /path/to/takoform-edge-modules/scripts/verify-edge-app.mjs . --run-tofu-validate --require-pinned
+# During pre-pin development before running Commit 2/3:
+node /path/to/takoform-edge-modules/scripts/verify-edge-app.mjs . --allow-local
+```
+
+## Step 5: Push, Smoke-Test, and Tag a SemVer Release (30 seconds)
+
+Push your 3 commits to GitHub first so the pinned `raw.githubusercontent.com` URLs are reachable:
+
+```sh
+git remote add origin https://github.com/OWNER/REPO.git
+git push -u origin main
 ```
 
 Optional live smoke test against any Takoform v1 Host:
 
 ```sh
+cd deploy/takoform-edge-v1
 export TAKOFORM_ENDPOINT="https://api.takoserver.com"
 export TAKOFORM_TOKEN="<bearer-token>"
 export TAKOFORM_ALLOWANCE_ID="<allowance-id>"
 
+tofu init -lockfile=readonly
 tofu plan
 tofu apply
 curl -fsS "$(tofu output -raw launch_url)"
 tofu destroy
 ```
 
-## Step 5: Tag a SemVer Release and Publish (30 seconds)
+Tag and push your SemVer release:
 
 ```sh
-git add .well-known
-git commit -m "chore: add Takosumi install and Store manifests"
 git tag -a v0.1.0 -m "v0.1.0"
-git push origin main v0.1.0
+git push origin v0.1.0
 ```
 
 Your repository can now be installed directly into any Takosumi Workspace by repository URL (`https://github.com/OWNER/REPO` at tag `v0.1.0`), or submitted to the public Takosumi Store catalog.
 
 ## Checklist Before Tagging
 
-- [ ] `StaticAssetBundle` contains `<= 512` files (for static or hybrid apps).
-- [ ] Every manifest URL in `variables.tf` uses a 40-character lowercase Git commit SHA on `raw.githubusercontent.com` (never `main` or a mutable branch/tag).
-- [ ] Every `*_sha256` matches `sha256sum deploy/takoform-edge-v1/artifacts/*-manifest.json` exactly.
-- [ ] `outputs.tf` exposes `launch_url`, `app_url`, `worker_name`, and `edge_resource_ids`.
+- [ ] `verify-edge-app@v0.2.0` passes with `run-tofu-validate: "true"` and `require-pinned: "true"`.
+- [ ] All commits (including `.well-known/`, vendored modules, lockfile, artifacts, and manifests) are pushed to `origin/main`.
+- [ ] `StaticAssetBundle` uses parameterless RFC 9110 media types (`text/html`, `text/css`, etc.) and contains `<= 512` files (`<= 16 MiB/file`, `<= 128 MiB` total).
+- [ ] Built Worker scripts contain zero `node:*` or `bun:*` imports and bundle any npm dependencies.
+- [ ] Every manifest URL in `artifacts/*-manifest.json` and `variables.tf` uses a 40-character lowercase Git commit SHA on `raw.githubusercontent.com` (never `main` or a mutable branch/tag).
+- [ ] `outputs.tf` exposes `launch_url`, `app_url`, `worker_name`, and `edge_resource_ids` (plus `mcp_url` when declaring an `mcp.server` interface).
 - [ ] Secrets are never hardcoded in `vars` or `variables.tf`; pass them via `ephemeral = true` variables into `private_inputs_wo`.
-- [ ] `tofu init -backend=false && tofu validate` exits `0`.
+- [ ] `.well-known/tcs.json` points `iconUrl` to a committed local PNG/SVG (`<= 512 KiB`) that passes `safeSvg` (for SVG).

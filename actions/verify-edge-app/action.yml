@@ -1,0 +1,82 @@
+name: "Verify Takosumi Edge App"
+description: "Verify .well-known manifests, icon safety, OpenTofu Edge 1.0.0 invariants, and artifact caps/purity for a Takosumi Edge application repository."
+
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  working-directory:
+    description: "Path to the Edge app repository root relative to the workspace."
+    required: false
+    default: "."
+  module-path:
+    description: "OpenTofu module path relative to working-directory (defaults to modulePath in .well-known/tcs.json or deploy/takoform-edge-v1)."
+    required: false
+    default: ""
+  run-tofu-validate:
+    description: "Run tofu fmt -check -recursive, tofu init -backend=false -lockfile=readonly, and tofu validate inside the module directory."
+    required: false
+    default: "true"
+  tofu-version:
+    description: "OpenTofu version to install when run-tofu-validate is true."
+    required: false
+    default: "1.11.0"
+  allow-unpinned:
+    description: "Allow non-pinned or local URLs in artifacts/*-manifest.json during pre-pin development."
+    required: false
+    default: "false"
+  require-pinned:
+    description: "Release verification mode: require every declared *_manifest_url/*_manifest_sha256 default and artifacts/*-manifest.json to exist and be pinned."
+    required: false
+    default: "false"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+
+    - name: Setup OpenTofu
+      if: ${{ inputs.run-tofu-validate == 'true' }}
+      uses: opentofu/setup-opentofu@v1
+      with:
+        tofu_version: ${{ inputs.tofu-version }}
+        tofu_wrapper: false
+
+    - name: Verify Edge App
+      shell: bash
+      env:
+        VERIFY_WORKING_DIR: ${{ inputs.working-directory }}
+        VERIFY_MODULE_PATH: ${{ inputs.module-path }}
+        VERIFY_RUN_TOFU_VALIDATE: ${{ inputs.run-tofu-validate }}
+        VERIFY_ALLOW_UNPINNED: ${{ inputs.allow-unpinned }}
+        VERIFY_REQUIRE_PINNED: ${{ inputs.require-pinned }}
+        VERIFY_ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        args=("$VERIFY_WORKING_DIR")
+        if [[ -n "$VERIFY_MODULE_PATH" ]]; then
+          args+=(--module-path "$VERIFY_MODULE_PATH")
+        fi
+        if [[ "$VERIFY_RUN_TOFU_VALIDATE" == "true" ]]; then
+          args+=(--run-tofu-validate)
+        elif [[ "$VERIFY_RUN_TOFU_VALIDATE" != "false" ]]; then
+          echo "Invalid run-tofu-validate input: $VERIFY_RUN_TOFU_VALIDATE (expected 'true' or 'false')" >&2
+          exit 1
+        fi
+        if [[ "$VERIFY_ALLOW_UNPINNED" == "true" ]]; then
+          args+=(--allow-unpinned)
+        elif [[ "$VERIFY_ALLOW_UNPINNED" != "false" ]]; then
+          echo "Invalid allow-unpinned input: $VERIFY_ALLOW_UNPINNED (expected 'true' or 'false')" >&2
+          exit 1
+        fi
+        if [[ "$VERIFY_REQUIRE_PINNED" == "true" ]]; then
+          args+=(--require-pinned)
+        elif [[ "$VERIFY_REQUIRE_PINNED" != "false" ]]; then
+          echo "Invalid require-pinned input: $VERIFY_REQUIRE_PINNED (expected 'true' or 'false')" >&2
+          exit 1
+        fi
+        node "$VERIFY_ACTION_PATH/../../scripts/verify-edge-app.mjs" "${args[@]}"

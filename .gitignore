@@ -11,6 +11,7 @@ override.tf.json
 .terraformrc
 terraform.rc
 .terraform.lock.hcl
+!templates/starter-edge-app/deploy/takoform-edge-v1/.terraform.lock.hcl
 .DS_Store
 node_modules/
 dist/

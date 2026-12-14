@@ -1,6 +1,8 @@
 # Publish Your App to Takosumi Store in 5 Minutes
 
-This guide walks through scaffolding, testing, verifying, and publishing any static web app or portable Edge 1.0 Worker so anyone can install it into their own Takosumi Workspace with a single click—using immutable content-addressed artifacts, zero lock-in, and zero idle compute cost.
+This guide walks through scaffolding, testing, verifying, and publishing any static web app or portable Edge 1.0 Worker so anyone can review and install it into their own Takosumi Workspace—using immutable content-addressed artifacts, zero lock-in, and zero idle compute cost.
+
+For a complete, runnable SQLite + Streamable-HTTP MCP (`2025-11-25`) tutorial covering `@takos-inc/edge-kit@v0.1.0`, `takosumi-dev-server` (`taksrv_dev_*` + `bun run mcp:smoke`), Takosumi Store (TCS 2.0) submission, and connecting MCP tools from `takos`, see the **[End-to-End Developer Guide](end-to-end-mcp-app-guide.md)**.
 
 ## Prerequisites
 
@@ -38,32 +40,34 @@ Every scaffolded repository comes pre-configured with:
 
 For apps that authenticate workspace members or expose a Streamable-HTTP MCP (`2025-11-25`) server:
 
-1. **Add [`@takos-inc/edge-kit`](https://github.com/takos-inc/edge-kit)** to your Worker for pure-Edge Takosumi Workspace OIDC/JWT verification, RFC 9728 OAuth protected-resource metadata (`/.well-known/oauth-protected-resource`), and MCP bearer-token guards without any Node.js or Bun dependencies.
+1. **Add [`@takos-inc/edge-kit`](https://github.com/takos-inc/edge-kit)** (`v0.1.0`) to your Worker for pure-Edge Takosumi Interface OAuth (`taksrv_*`) verification, RFC 9728 OAuth protected-resource metadata (`/.well-known/oauth-protected-resource`), and MCP `2025-11-25` bearer-token guards without any Node.js or Bun dependencies.
    - Because Edge `ModuleWorker/1.0.0` bundles do not resolve `node_modules` at runtime, bundle any external npm packages into a single ESM file before staging (for example: `bun build src/worker.mjs --target=browser --format=esm --outfile=dist/worker.mjs`, then pass `--worker dist/worker.mjs` to `build-and-pin.mjs stage`).
-2. **Run [`takosumi-dev-server`](https://github.com/takos-inc/takosumi-dev-server)** locally to simulate the Takosumi OIDC issuer and Workspace API on loopback (`http://127.0.0.1:8792`):
+2. **Run [`takosumi-dev-server`](https://github.com/takos-inc/takosumi-dev-server)** in a sibling directory (outside your app repo so `git add -A` never stages it) to simulate the Takosumi OIDC issuer and Workspace API on loopback (`http://127.0.0.1:8792`):
 
    ```sh
-   git clone https://github.com/takos-inc/takosumi-dev-server.git
-   cd takosumi-dev-server
-   bun install && bun run dev
+   git clone https://github.com/takos-inc/takosumi-dev-server.git ../takosumi-dev-server
+   cd ../takosumi-dev-server
+   bun install --frozen-lockfile && bun run dev
    ```
 
    Point your local Worker environment at `OIDC_ISSUER_URL=http://127.0.0.1:8792` (bootstrap token: `takosumi-dev-token`, principal: `developer@local.test`, workspace: `ws_local`) to test browser login (Authorization Code + PKCE S256) and short-lived MCP invocation tokens end-to-end before deploying.
 
 ## Step 3: Build and Pin Artifacts in 3 Immutable Commits (2 minutes)
 
-Takoform v1 Hosts verify every artifact by fetching a direct HTTP 200 JSON manifest (zero redirects, `identity` encoding) whose exact bytes match `sha256`. Because a Git commit hash depends on the files inside it, immutable pinning uses **3 small commits**:
+Pinning manifests and payloads to immutable 40-character Git commit SHAs on `raw.githubusercontent.com` delivers direct HTTP `200` responses (`identity` encoding, zero redirects) whose exact bytes match `sha256` (satisfying both the Edge `1.0.0` specs and Takoserver's strict zero-redirect fetch policy). Because a Git commit hash depends on the files inside it, immutable pinning uses **3 small commits**:
 
-1. **Commit 1 — Stage payload files and commit the complete repository**:
+1. **Commit 1 — Stage payload files (run the single `stage` command matching your template) and commit the repository**:
 
    ```sh
-   # Static-only app:
+   # Pick ONE command matching your template:
+
+   # Option A — Static-only app:
    node scripts/build-and-pin.mjs stage --assets public
 
-   # Worker + static UI app (use dist/worker.mjs if bundled with external deps):
+   # Option B — Worker + static UI app (use dist/worker.mjs if bundled with external deps):
    node scripts/build-and-pin.mjs stage --worker src/worker.mjs --assets public
 
-   # Full-stack SQLite + MCP app:
+   # Option C — Full-stack SQLite + MCP app (use dist/worker.mjs if bundled with external deps such as @takos-inc/edge-kit):
    node scripts/build-and-pin.mjs stage --worker src/worker.mjs --assets public --migrations migrations
 
    git add -A
@@ -96,13 +100,17 @@ Why 3 commits? Every URL in `variables.tf` resolves to an immutable 40-character
 
 ## Step 4: Verify Automatically in CI and Locally (1 minute)
 
-### 5-Line GitHub Action (`verify-edge-app@v0.2.0`)
+### Minimal GitHub Action (`verify-edge-app@v0.2.0`)
 
 Every scaffolded repo already includes a workflow in `.github/workflows/ci.yml` (or drop this into any existing Edge app repo):
 
 ```yaml
 name: CI
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
 permissions:
   contents: read
 jobs:
@@ -111,6 +119,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: takos-inc/takoform-edge-modules/actions/verify-edge-app@v0.2.0
+        with:
+          require-pinned: ${{ startsWith(github.ref, 'refs/tags/v') }}
 ```
 
 The action checks:

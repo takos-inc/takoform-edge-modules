@@ -34,9 +34,9 @@ const VARIABLES_FILE = "deploy/takoform-edge-v1/variables.tf";
 const MAX_STATIC_ASSET_FILES = 512;
 
 const MEDIA_TYPES = new Map([
-  [".html", "text/html; charset=utf-8"],
-  [".htm", "text/html; charset=utf-8"],
-  [".css", "text/css; charset=utf-8"],
+  [".html", "text/html"],
+  [".htm", "text/html"],
+  [".css", "text/css"],
   [".js", "application/javascript"],
   [".mjs", "application/javascript+module"],
   [".json", "application/json"],
@@ -50,7 +50,7 @@ const MEDIA_TYPES = new Map([
   [".woff", "font/woff"],
   [".woff2", "font/woff2"],
   [".wasm", "application/wasm"],
-  [".txt", "text/plain; charset=utf-8"],
+  [".txt", "text/plain"],
   [".xml", "application/xml"],
   [".webmanifest", "application/manifest+json"],
   [".sql", "application/sql"],
@@ -160,8 +160,20 @@ function assertRepoAndSha(flags) {
   return { repo, sha };
 }
 
+function workerMediaTypeFor(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === ".mjs" || ext === ".js") return "application/javascript+module";
+  if (ext === ".wasm") return "application/wasm";
+  if (ext === ".txt") return "text/plain";
+  return "application/octet-stream";
+}
+
 function rawUrl(repo, sha, repoRelativePath) {
-  return `https://raw.githubusercontent.com/${repo}/${sha}/${repoRelativePath}`;
+  const encodedPath = repoRelativePath
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+  return `https://raw.githubusercontent.com/${repo}/${sha}/${encodedPath}`;
 }
 
 function runManifests(flags) {
@@ -174,9 +186,7 @@ function runManifests(flags) {
       path: rel,
       url: rawUrl(repo, sha, `${ARTIFACT_ROOT}/worker/${rel}`),
       sha256: sha256File(abs),
-      mediaType: rel.endsWith(".mjs") || rel.endsWith(".js")
-        ? "application/javascript+module"
-        : mediaTypeFor(abs),
+      mediaType: workerMediaTypeFor(abs),
     }));
     if (!files.some((f) => f.path === entrypoint)) {
       throw new Error(`Worker entrypoint "${entrypoint}" not found in ${workerDir}`);

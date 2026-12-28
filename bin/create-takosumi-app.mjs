@@ -1500,6 +1500,55 @@ function buildSqliteMcpTemplate(appName, title, actionRef) {
               label: { en: "Static assets manifest SHA-256", ja: "静的アセットマニフェストSHA-256" },
               advanced: true,
             },
+            {
+              name: "app_workspace_id",
+              source: { kind: "workspace_id" },
+              type: "string",
+              label: { en: "Workspace ID", ja: "ワークスペースID" },
+            },
+            {
+              name: "app_capsule_id",
+              source: { kind: "capsule_id" },
+              type: "string",
+              label: { en: "Capsule ID", ja: "カプセルID" },
+            },
+            {
+              name: "oidc_issuer_url",
+              source: { kind: "module_default" },
+              type: "string",
+              format: "url",
+              label: { en: "Takosumi Accounts issuer", ja: "Takosumi Accounts 発行者" },
+              advanced: true,
+            },
+            {
+              name: "oidc_client_id",
+              source: { kind: "module_default" },
+              type: "string",
+              label: { en: "Takosumi Accounts client ID", ja: "Takosumi Accounts クライアントID" },
+              advanced: true,
+            },
+            {
+              name: "oidc_owner_sub",
+              source: { kind: "module_default" },
+              type: "string",
+              label: { en: "Owner account subject", ja: "オーナーアカウントID" },
+              advanced: true,
+            },
+          ],
+          requires: [
+            {
+              kind: "identity.oidc",
+              callbackPath: "/api/auth/callback",
+              scopes: ["openid", "profile", "email"],
+              originOutput: "launch_url",
+              deliver: {
+                variables: {
+                  issuerUrl: "oidc_issuer_url",
+                  clientId: "oidc_client_id",
+                  ownerSubject: "oidc_owner_sub",
+                },
+              },
+            },
           ],
           interfaces: [
             {
@@ -1612,9 +1661,14 @@ module "app" {
   run_worker_first       = true
   not_found_handling     = "none"
 
-  vars = {
-    APP_TITLE = var.app_title
-  }
+  vars = merge(
+    { APP_TITLE = var.app_title },
+    var.app_workspace_id != "" ? { APP_WORKSPACE_ID = var.app_workspace_id } : {},
+    var.app_capsule_id != "" ? { APP_CAPSULE_ID = var.app_capsule_id } : {},
+    var.oidc_issuer_url != "" ? { OIDC_ISSUER_URL = var.oidc_issuer_url } : {},
+    var.oidc_client_id != "" ? { OIDC_CLIENT_ID = var.oidc_client_id } : {},
+    var.oidc_owner_sub != "" ? { OIDC_OWNER_SUB = var.oidc_owner_sub } : {},
+  )
 }
 `;
 
@@ -1680,6 +1734,41 @@ variable "assets_manifest_sha256" {
   default     = "0000000000000000000000000000000000000000000000000000000000000000"
   nullable    = false
 }
+
+variable "app_workspace_id" {
+  description = "Takosumi Workspace ID injected during workspace install."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "app_capsule_id" {
+  description = "Takosumi Capsule ID injected during workspace install."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "oidc_issuer_url" {
+  description = "Takosumi Accounts OIDC issuer URL delivered via identity.oidc."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "oidc_client_id" {
+  description = "Takosumi Accounts OIDC client ID delivered via identity.oidc."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "oidc_owner_sub" {
+  description = "Workspace owner pairwise subject delivered via identity.oidc."
+  type        = string
+  default     = ""
+  nullable    = false
+}
 `;
 
   const outputsTf = `output "launch_url" {
@@ -1720,13 +1809,19 @@ CREATE INDEX IF NOT EXISTS idx_items_created_at ON items (created_at DESC);
 
   const workerMjs = `/**
  * Pure Web-Standard Edge Worker (Edge Forms 1.0.0: ModuleWorker + SQLiteDatabase + StaticAssetBundle)
- * with a stateless Streamable-HTTP MCP (2025-11-25) server at POST /mcp.
+ * with a fail-closed Streamable-HTTP MCP (2025-11-25) server at POST /mcp.
  *
- * Production auth & local testing:
- * - Use @takos-inc/edge-kit (https://github.com/takos-inc/edge-kit) to add
- *   Takosumi Workspace OIDC/JWT verification, RFC 9728 OAuth metadata, and
- *   MCP bearer-token validation before exposing private data. Remember to
- *   bundle external npm packages into a single ESM file before staging.
+ * Security defaults (fail-closed):
+ * - Both /mcp and /api/items* require authentication and reject cross-origin requests
+ *   (Origin / Sec-Fetch-Site) plus non-JSON POST payloads (Content-Type: application/json).
+ * - In Takosumi workspaces, OIDC_ISSUER_URL, APP_WORKSPACE_ID, and APP_CAPSULE_ID are
+ *   injected automatically to verify Takosumi Interface OAuth bearer tokens against
+ *   \${OIDC_ISSUER_URL}/oauth/userinfo (and publish RFC 9728 metadata).
+ * - You may also configure MCP_AUTH_TOKEN (via Write-Only private_inputs_wo) for static
+ *   bearer-token authentication, or set DEV_ALLOW_UNAUTHENTICATED=true strictly on loopback
+ *   (http://127.0.0.1 / http://localhost) during local development.
+ * - For token caching and browser OIDC PKCE login, upgrade to @takos-inc/edge-kit
+ *   (https://github.com/takos-inc/edge-kit) and bundle into a single ESM file before staging.
  * - Run takosumi-dev-server (https://github.com/takos-inc/takosumi-dev-server)
  *   locally on http://127.0.0.1:8792 to test OIDC login and MCP invocation tokens.
  */
@@ -1735,6 +1830,7 @@ const MCP_PROTOCOL_VERSION = "2025-11-25";
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-11-25", "2025-06-18", "2025-03-26"]);
 const SERVER_NAME = "${appName}";
 const SERVER_VERSION = "0.1.0";
+const REQUIRED_MCP_SCOPE = "mcp.invoke";
 
 const SECURITY_HEADERS = {
   "x-content-type-options": "nosniff",
@@ -1788,6 +1884,212 @@ function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function isLoopbackHttpUrl(raw) {
+  if (typeof raw !== "string" || !raw) return false;
+  try {
+    const { protocol, hostname } = new URL(raw);
+    return (
+      protocol === "http:" &&
+      (hostname === "127.0.0.1" ||
+        hostname === "localhost" ||
+        hostname === "::1" ||
+        hostname === "[::1]")
+    );
+  } catch {
+    return false;
+  }
+}
+
+function getCanonicalOrigin(request, env) {
+  if (typeof env.APP_URL === "string" && env.APP_URL.trim().length > 0) {
+    try {
+      return new URL(env.APP_URL.trim()).origin;
+    } catch {
+      return null;
+    }
+  }
+  return new URL(request.url).origin;
+}
+
+function normalizeIssuerUrl(raw, allowLoopbackHttp) {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  let parsed;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    return null;
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return null;
+  }
+  if (parsed.protocol !== "https:") {
+    if (!(allowLoopbackHttp && isLoopbackHttpUrl(parsed.href))) {
+      return null;
+    }
+  }
+  return parsed.href.replace(/\\/+$/u, "");
+}
+
+function isAllowedOrigin(request, expectedOrigin) {
+  const secFetchSite = request.headers.get("sec-fetch-site");
+  if (secFetchSite && secFetchSite.trim().toLowerCase() === "cross-site") {
+    return false;
+  }
+  const originHeader = request.headers.get("origin");
+  if (originHeader === null) {
+    return true;
+  }
+  if (!expectedOrigin || originHeader.trim().toLowerCase() === "null") {
+    return false;
+  }
+  try {
+    return new URL(originHeader).origin === expectedOrigin;
+  } catch {
+    return false;
+  }
+}
+
+function hasJsonContentType(request) {
+  const raw = request.headers.get("content-type");
+  if (!raw) return false;
+  const mediaType = raw.split(";", 1)[0].trim().toLowerCase();
+  return mediaType === "application/json";
+}
+
+function parseBearerToken(request) {
+  const auth = request.headers.get("authorization");
+  if (!auth) return null;
+  const m = /^Bearer\\s+(\\S+)$/iu.exec(auth.trim());
+  return m ? m[1] : null;
+}
+
+async function timingSafeEqualStrings(a, b) {
+  const enc = new TextEncoder();
+  const [ha, hb] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(a)),
+    crypto.subtle.digest("SHA-256", enc.encode(b)),
+  ]);
+  const ba = new Uint8Array(ha);
+  const bb = new Uint8Array(hb);
+  let diff = 0;
+  for (let i = 0; i < ba.length; i++) {
+    diff |= ba[i] ^ bb[i];
+  }
+  return diff === 0;
+}
+
+async function verifyInterfaceOAuthToken(
+  token,
+  { issuerUrl, expectedAudience, workspaceId, capsuleId },
+) {
+  let res;
+  try {
+    res = await fetch(\`\${issuerUrl}/oauth/userinfo\`, {
+      method: "GET",
+      headers: {
+        authorization: \`Bearer \${token}\`,
+        accept: "application/json",
+      },
+      redirect: "error",
+    });
+  } catch {
+    return false;
+  }
+  if (!res.ok) return false;
+
+  let claims;
+  try {
+    claims = await res.json();
+  } catch {
+    return false;
+  }
+  if (!isPlainObject(claims)) return false;
+  if (claims.token_use !== "interface_oauth") return false;
+  if (claims.workspace_id !== workspaceId || claims.capsule_id !== capsuleId) return false;
+
+  const audMatch =
+    (typeof claims.aud === "string" && claims.aud === expectedAudience) ||
+    (Array.isArray(claims.aud) && claims.aud.includes(expectedAudience));
+  if (!audMatch) return false;
+
+  const scopeMatch =
+    (typeof claims.scope === "string" &&
+      claims.scope.split(/\\s+/u).includes(REQUIRED_MCP_SCOPE)) ||
+    (Array.isArray(claims.scopes) && claims.scopes.includes(REQUIRED_MCP_SCOPE));
+  return scopeMatch;
+}
+
+async function authorizeRequest(request, env, origin) {
+  const isLoopback =
+    isLoopbackHttpUrl(request.url) &&
+    (!env.APP_URL || isLoopbackHttpUrl(env.APP_URL));
+  const staticToken =
+    typeof env.MCP_AUTH_TOKEN === "string" && env.MCP_AUTH_TOKEN.trim().length > 0
+      ? env.MCP_AUTH_TOKEN.trim()
+      : null;
+  const issuerUrl = normalizeIssuerUrl(env.OIDC_ISSUER_URL, isLoopback);
+  const workspaceId =
+    typeof env.APP_WORKSPACE_ID === "string" ? env.APP_WORKSPACE_ID.trim() : "";
+  const capsuleId =
+    typeof env.APP_CAPSULE_ID === "string" ? env.APP_CAPSULE_ID.trim() : "";
+  const hasInterfaceOAuth = Boolean(issuerUrl && workspaceId && capsuleId);
+  const allowDevUnauth = env.DEV_ALLOW_UNAUTHENTICATED === "true" && isLoopback;
+
+  if (!staticToken && !hasInterfaceOAuth) {
+    if (allowDevUnauth) {
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      status: 503,
+      error: "auth_not_configured",
+      message:
+        "Authentication is required. Configure Takosumi Interface OAuth (OIDC_ISSUER_URL, APP_WORKSPACE_ID, APP_CAPSULE_ID), set MCP_AUTH_TOKEN, or set DEV_ALLOW_UNAUTHENTICATED=true on loopback http://127.0.0.1 for local development.",
+    };
+  }
+
+  const wwwAuthenticate =
+    issuerUrl && origin
+      ? \`Bearer resource_metadata="\${origin}/.well-known/oauth-protected-resource/mcp", scope="\${REQUIRED_MCP_SCOPE}"\`
+      : \`Bearer realm="\${SERVER_NAME}"\`;
+
+  const token = parseBearerToken(request);
+  if (!token) {
+    return {
+      ok: false,
+      status: 401,
+      error: "unauthorized",
+      message: "Missing or malformed Authorization: Bearer token",
+      wwwAuthenticate,
+    };
+  }
+
+  if (staticToken && (await timingSafeEqualStrings(token, staticToken))) {
+    return { ok: true };
+  }
+
+  if (
+    hasInterfaceOAuth &&
+    origin &&
+    (await verifyInterfaceOAuthToken(token, {
+      issuerUrl,
+      expectedAudience: \`\${origin}/mcp\`,
+      workspaceId,
+      capsuleId,
+    }))
+  ) {
+    return { ok: true };
+  }
+
+  return {
+    ok: false,
+    status: 401,
+    error: "unauthorized",
+    message: "Invalid or expired bearer token",
+    wwwAuthenticate,
+  };
+}
+
 function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
@@ -1800,12 +2102,19 @@ function json(data, status = 200, extraHeaders = {}) {
   });
 }
 
-function mcpJson(payload, status = 200, version = MCP_PROTOCOL_VERSION) {
-  return json(payload, status, { "mcp-protocol-version": version });
+function mcpJson(payload, status = 200, version = MCP_PROTOCOL_VERSION, extraHeaders = {}) {
+  return json(payload, status, { "mcp-protocol-version": version, ...extraHeaders });
 }
 
-function jsonRpcError(id, code, message, status = 200, version = MCP_PROTOCOL_VERSION) {
-  return mcpJson({ jsonrpc: "2.0", id, error: { code, message } }, status, version);
+function jsonRpcError(
+  id,
+  code,
+  message,
+  status = 200,
+  version = MCP_PROTOCOL_VERSION,
+  extraHeaders = {},
+) {
+  return mcpJson({ jsonrpc: "2.0", id, error: { code, message } }, status, version, extraHeaders);
 }
 
 function toolResult(id, payload, { isError = false, version = MCP_PROTOCOL_VERSION } = {}) {
@@ -1878,12 +2187,29 @@ async function createItem(db, title, notes = "") {
   return rows[0];
 }
 
-async function handleMcp(request, env) {
+async function handleMcp(request, env, origin) {
   if (request.method !== "POST") {
     return new Response("Method Not Allowed", {
       status: 405,
       headers: { ...SECURITY_HEADERS, allow: "POST" },
     });
+  }
+
+  if (!isAllowedOrigin(request, origin)) {
+    return jsonRpcError(null, -32600, "Forbidden Origin", 403);
+  }
+
+  const auth = await authorizeRequest(request, env, origin);
+  if (!auth.ok) {
+    const extraHeaders = auth.wwwAuthenticate ? { "www-authenticate": auth.wwwAuthenticate } : {};
+    return jsonRpcError(
+      null,
+      -32600,
+      auth.message,
+      auth.status,
+      MCP_PROTOCOL_VERSION,
+      extraHeaders,
+    );
   }
 
   const headerVersion = request.headers.get("mcp-protocol-version");
@@ -1896,6 +2222,16 @@ async function handleMcp(request, env) {
     );
   }
   const responseVersion = headerVersion ?? MCP_PROTOCOL_VERSION;
+
+  if (!hasJsonContentType(request)) {
+    return jsonRpcError(
+      null,
+      -32600,
+      "Content-Type must be application/json",
+      415,
+      responseVersion,
+    );
+  }
 
   let rpc;
   try {
@@ -2014,47 +2350,86 @@ async function handleMcp(request, env) {
 export default {
   async fetch(request, env = {}) {
     const url = new URL(request.url);
+    const origin = getCanonicalOrigin(request, env);
     const title = env.APP_TITLE || "${title}";
 
     if (request.method === "GET" && url.pathname === "/healthz") {
       return json({ ok: true, app: title, protocolVersion: MCP_PROTOCOL_VERSION });
     }
 
+    // RFC 9728 OAuth 2.0 Protected Resource Metadata (origin-root + path-inserted)
+    if (
+      request.method === "GET" &&
+      (url.pathname === "/.well-known/oauth-protected-resource" ||
+        url.pathname === "/.well-known/oauth-protected-resource/mcp")
+    ) {
+      const isLoopback =
+        isLoopbackHttpUrl(request.url) &&
+        (!env.APP_URL || isLoopbackHttpUrl(env.APP_URL));
+      const issuerUrl = normalizeIssuerUrl(env.OIDC_ISSUER_URL, isLoopback);
+      if (!issuerUrl || !origin) {
+        return json({ error: "oauth_not_configured" }, 404);
+      }
+      return json({
+        resource: \`\${origin}/mcp\`,
+        authorization_servers: [issuerUrl],
+        scopes_supported: [REQUIRED_MCP_SCOPE],
+        bearer_methods_supported: ["header"],
+      });
+    }
+
     if (url.pathname === "/mcp") {
-      return handleMcp(request, env);
+      return handleMcp(request, env, origin);
     }
 
-    if (request.method === "GET" && url.pathname === "/api/items") {
-      const items = await listItems(env.DB, 50);
-      return json({ app: title, items });
-    }
+    if (url.pathname === "/api/items" || /^\\/api\\/items\\/([0-9]+)$/u.test(url.pathname)) {
+      if (!isAllowedOrigin(request, origin)) {
+        return json({ error: "forbidden_origin" }, 403);
+      }
 
-    if (request.method === "POST" && url.pathname === "/api/items") {
-      let body;
-      try {
-        body = await request.json();
-      } catch {
-        return json({ error: "invalid_json" }, 400);
+      const auth = await authorizeRequest(request, env, origin);
+      if (!auth.ok) {
+        const extraHeaders = auth.wwwAuthenticate
+          ? { "www-authenticate": auth.wwwAuthenticate }
+          : {};
+        return json({ error: auth.error, message: auth.message }, auth.status, extraHeaders);
       }
-      const err = validateToolArgs("create_item", body);
-      if (err) {
-        return json({ error: err }, 400);
-      }
-      const item = await createItem(env.DB, body.title, body.notes ?? "");
-      return json({ item }, 201);
-    }
 
-    const deleteMatch = /^\\/api\\/items\\/([0-9]+)$/u.exec(url.pathname);
-    if (request.method === "DELETE" && deleteMatch) {
-      const itemId = Number.parseInt(deleteMatch[1], 10);
-      const { rows } = await env.DB.execute(
-        "DELETE FROM items WHERE id = ?1 RETURNING id",
-        [itemId],
-      );
-      if (rows.length === 0) {
-        return json({ error: "not_found" }, 404);
+      if (request.method === "GET" && url.pathname === "/api/items") {
+        const items = await listItems(env.DB, 50);
+        return json({ app: title, items });
       }
-      return json({ deleted: true, id: rows[0].id });
+
+      if (request.method === "POST" && url.pathname === "/api/items") {
+        if (!hasJsonContentType(request)) {
+          return json({ error: "unsupported_media_type" }, 415);
+        }
+        let body;
+        try {
+          body = await request.json();
+        } catch {
+          return json({ error: "invalid_json" }, 400);
+        }
+        const err = validateToolArgs("create_item", body);
+        if (err) {
+          return json({ error: err }, 400);
+        }
+        const item = await createItem(env.DB, body.title, body.notes ?? "");
+        return json({ item }, 201);
+      }
+
+      const deleteMatch = /^\\/api\\/items\\/([0-9]+)$/u.exec(url.pathname);
+      if (request.method === "DELETE" && deleteMatch) {
+        const itemId = Number.parseInt(deleteMatch[1], 10);
+        const { rows } = await env.DB.execute(
+          "DELETE FROM items WHERE id = ?1 RETURNING id",
+          [itemId],
+        );
+        if (rows.length === 0) {
+          return json({ error: "not_found" }, 404);
+        }
+        return json({ deleted: true, id: rows[0].id });
+      }
     }
 
     if (url.pathname.startsWith("/api/")) {
@@ -2190,10 +2565,17 @@ const listEl = document.getElementById("items");
 
 async function loadItems() {
   const res = await fetch("/api/items");
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const li = document.createElement("li");
+    li.textContent =
+      data.message || "Authentication required (configure OIDC/session auth or local dev mode).";
+    listEl.replaceChildren(li);
+    return;
+  }
   if (data.app) titleEl.textContent = data.app;
   listEl.replaceChildren(
-    ...data.items.map((item) => {
+    ...(data.items ?? []).map((item) => {
       const li = document.createElement("li");
       const info = document.createElement("div");
       const strong = document.createElement("strong");
@@ -2239,10 +2621,11 @@ loadItems();
 
 Full-stack Pure-Edge **SQLite + Streamable-HTTP MCP (\`2025-11-25\`) + Static UI** app using vendored \`deploy/takoform-edge-v1/modules/edge-sqlite-app\`.
 
-## Local OIDC & MCP Testing
+## Security & Local OIDC / MCP Testing
 
-- **Auth & MCP Helpers:** Add [\`@takos-inc/edge-kit\`](https://github.com/takos-inc/edge-kit) to verify Takosumi Workspace OIDC sessions, publish RFC 9728 OAuth protected-resource metadata, and authenticate \`POST /mcp\` bearer tokens in production. Bundle external dependencies (e.g. \`bun build src/worker.mjs --target=browser --format=esm --outfile=dist/worker.mjs\`) before staging.
-- **Local Control-Plane Simulator:** Run [\`takosumi-dev-server\`](https://github.com/takos-inc/takosumi-dev-server) locally (\`http://127.0.0.1:8792\`) to test OIDC Authorization Code + PKCE login and short-lived MCP invocation tokens without a live Takosumi Workspace.
+- **Fail-Closed by Default:** Both \`POST /mcp\` and \`/api/items*\` reject unauthenticated requests (\`503\` until auth is configured, \`401\` on missing/invalid bearer token), cross-origin browser requests (\`403\`), and non-JSON \`POST\` payloads (\`415\`).
+- **Workspace Interface OAuth:** \`.well-known/takosumi.json\` and \`deploy/takoform-edge-v1/variables.tf\` declare \`app_workspace_id\`, \`app_capsule_id\`, and \`identity.oidc\` delivery (\`oidc_issuer_url\`, \`oidc_client_id\`, \`oidc_owner_sub\`). For cached verification and browser OIDC PKCE login, add [\`@takos-inc/edge-kit\`](https://github.com/takos-inc/edge-kit) and bundle external dependencies (e.g. \`bun build src/worker.mjs --target=browser --format=esm --outfile=dist/worker.mjs\`) before staging.
+- **Local Control-Plane Simulator:** Run [\`takosumi-dev-server\`](https://github.com/takos-inc/takosumi-dev-server) locally (\`http://127.0.0.1:8792\`) to test OIDC Authorization Code + PKCE login and short-lived MCP invocation tokens without a live Takosumi Workspace (or set \`DEV_ALLOW_UNAUTHENTICATED=true\` strictly on loopback \`http://127.0.0.1\` during offline UI prototyping).
 
 ## Build & Pin (3 Immutable Commits)
 

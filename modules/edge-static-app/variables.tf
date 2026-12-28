@@ -19,9 +19,10 @@ variable "assets_manifest_url" {
       length(var.assets_manifest_url) <= 8192 &&
       can(regex("^https://[A-Za-z0-9][A-Za-z0-9.-]*\\.[A-Za-z0-9-]+(/[^?#[:space:]]*)?$", var.assets_manifest_url)) &&
       !can(regex("^https://[0-9]+(\\.[0-9]+){3}(/|$)", var.assets_manifest_url)) &&
-      !can(regex("^https://[^/:?#]+\\.(localhost|local|internal|lan|home\\.arpa|test|invalid|example)(/|$)", lower(var.assets_manifest_url)))
+      !can(regex("^https://[^/:?#]+\\.(localhost|local|internal|lan|home\\.arpa|test|invalid|example)(/|$)", lower(var.assets_manifest_url))) &&
+      !can(regex("(\\\\|/\\.\\.?(/|$)|%(2[ef]|5c))", lower(var.assets_manifest_url)))
     )
-    error_message = "assets_manifest_url must be a public-DNS https URL with no port, credentials, query, or fragment."
+    error_message = "assets_manifest_url must be a public-DNS https URL with no port, credentials, query, fragment, or path traversal."
   }
 }
 

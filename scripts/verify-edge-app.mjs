@@ -24,12 +24,14 @@ import { createHash } from "node:crypto";
 import {
   existsSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -77,6 +79,97 @@ const RAW_GITHUB_PINNED_URL_RE =
 const ALL_ZERO_SHA40 = "0".repeat(40);
 const APP_ID_RE = /^[a-z][a-z0-9-]{1,62}[a-z0-9]$/u;
 const WORKER_SCRIPT_EXTS = new Set([".js", ".mjs", ".cjs"]);
+
+const ALLOWED_OPENTOFU_PROVIDER = "registry.opentofu.org/takos-inc/edge";
+const ALLOWED_OPENTOFU_PROVIDER_SHORTHAND = "takos-inc/edge";
+const ALLOWED_OFFICIAL_REMOTE_MODULE_RE =
+  /^git::https:\/\/github\.com\/takos-inc\/takoform-edge-modules\.git\/\/modules\/(?:edge-static-app|edge-worker-app|edge-sqlite-app)\?ref=(?:v[0-9]+\.[0-9]+\.[0-9]+|[0-9a-f]{40})$/u;
+
+const SAFE_SVG_ELEMENTS = new Set([
+  "svg",
+  "g",
+  "path",
+  "rect",
+  "circle",
+  "ellipse",
+  "line",
+  "polyline",
+  "polygon",
+  "defs",
+  "linearGradient",
+  "radialGradient",
+  "stop",
+  "clipPath",
+  "mask",
+  "title",
+  "desc",
+]);
+
+const SAFE_SVG_ATTRS = new Set([
+  "id",
+  "version",
+  "viewBox",
+  "width",
+  "height",
+  "x",
+  "y",
+  "x1",
+  "y1",
+  "x2",
+  "y2",
+  "cx",
+  "cy",
+  "r",
+  "rx",
+  "ry",
+  "d",
+  "points",
+  "preserveAspectRatio",
+  "role",
+  "aria-label",
+  "aria-hidden",
+  "focusable",
+  "offset",
+  "stop-color",
+  "stop-opacity",
+  "gradientUnits",
+  "gradientTransform",
+  "spreadMethod",
+  "fx",
+  "fy",
+  "fr",
+  "clipPathUnits",
+  "maskUnits",
+  "maskContentUnits",
+  "clip-path",
+  "clip-rule",
+  "mask",
+  "mask-type",
+  "transform",
+  "fill",
+  "fill-opacity",
+  "fill-rule",
+  "stroke",
+  "stroke-width",
+  "stroke-linecap",
+  "stroke-linejoin",
+  "stroke-miterlimit",
+  "stroke-dasharray",
+  "stroke-dashoffset",
+  "stroke-opacity",
+  "opacity",
+  "color",
+  "display",
+  "visibility",
+  "shape-rendering",
+  "paint-order",
+  "vector-effect",
+  "overflow",
+]);
+
+const SAFE_SVG_URL_ATTRS = new Set(["fill", "stroke", "clip-path", "mask"]);
+const SAFE_SVG_TEXT_CONTAINERS = new Set(["title", "desc"]);
+const MAX_SVG_DEPTH = 64;
 
 const TAKOSUMI_VALID_INPUT_SOURCE_KINDS = new Set([
   "user",
@@ -157,8 +250,88 @@ function asciiSlice(bytes, start, end) {
   return String.fromCharCode(...bytes.slice(start, end));
 }
 
+function isXmlWhitespace(ch) {
+  return ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
+}
+
+function isValidXmlCodePoint(cp) {
+  return (
+    cp === 0x09 ||
+    cp === 0x0a ||
+    cp === 0x0d ||
+    (cp >= 0x20 && cp <= 0xd7ff) ||
+    (cp >= 0xe000 && cp <= 0xfffd) ||
+    (cp >= 0x10000 && cp <= 0x10ffff)
+  );
+}
+
+function decodeXmlEntities(raw) {
+  let out = "";
+  let i = 0;
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (ch !== "&") {
+      out += ch;
+      i++;
+      continue;
+    }
+    const semi = raw.indexOf(";", i + 1);
+    if (semi === -1) return null;
+    const entity = raw.slice(i + 1, semi);
+    if (entity === "amp") out += "&";
+    else if (entity === "lt") out += "<";
+    else if (entity === "gt") out += ">";
+    else if (entity === "quot") out += '"';
+    else if (entity === "apos") out += "'";
+    else if (entity.startsWith("#x") || entity.startsWith("#X")) {
+      const hex = entity.slice(2);
+      if (!/^[0-9A-Fa-f]{1,7}$/u.test(hex)) return null;
+      const cp = Number.parseInt(hex, 16);
+      if (!isValidXmlCodePoint(cp)) return null;
+      out += String.fromCodePoint(cp);
+    } else if (entity.startsWith("#")) {
+      const dec = entity.slice(1);
+      if (!/^[0-9]{1,8}$/u.test(dec)) return null;
+      const cp = Number.parseInt(dec, 10);
+      if (!isValidXmlCodePoint(cp)) return null;
+      out += String.fromCodePoint(cp);
+    } else {
+      return null;
+    }
+    i = semi + 1;
+  }
+  return out;
+}
+
+function isSafeSvgAttrValue(attrName, rawValue) {
+  const decoded = decodeXmlEntities(rawValue);
+  if (decoded === null) return false;
+  if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/u.test(decoded)) {
+    return false;
+  }
+  if (attrName === "xmlns") {
+    return decoded === "http://www.w3.org/2000/svg";
+  }
+  if (attrName === "version") {
+    return decoded === "1.0" || decoded === "1.1" || decoded === "2.0";
+  }
+  if (/(?:javascript|vbscript|data)\s*:|expression\s*\(|@import/iu.test(decoded)) {
+    return false;
+  }
+  if (/url\s*\(/iu.test(decoded)) {
+    if (!SAFE_SVG_URL_ATTRS.has(attrName)) return false;
+    return /^\s*url\(\s*#[A-Za-z_][A-Za-z0-9_.-]*\s*\)(?:\s+(?:none|#[0-9A-Fa-f]{3,8}|[A-Za-z]+))?\s*$/u.test(
+      decoded,
+    );
+  }
+  return true;
+}
+
 /**
- * Matches takosumi-store's `safeSvg` validator exactly.
+ * Strict zero-dependency XML tokenizer and static allowlist SVG validator.
+ * Rejects DOCTYPE/ENTITY/CDATA, non-<?xml?> processing instructions, XML namespace
+ * prefixes (`xmlns:*`, `s:script`, `x:href`, etc.), SMIL/script/active elements,
+ * event handlers, style attributes, and external `url(...)` references.
  */
 export function safeSvg(bytes) {
   let text;
@@ -167,11 +340,173 @@ export function safeSvg(bytes) {
   } catch {
     return false;
   }
-  const normalized = text.replace(/^\uFEFF/u, "").trimStart();
-  if (!/^(?:<\?xml[^>]*>\s*)?<svg(?:\s|>)/iu.test(normalized)) return false;
-  return !/(?:<!doctype|<!entity|<script|<foreignObject|<iframe|<object|<embed|<audio|<video|<image|<style|<use|<feImage|\son[a-z]+\s*=|\s(?:href|xlink:href)\s*=|\sstyle\s*=)/iu.test(
-    normalized,
-  );
+  const normalized = text.replace(/^\uFEFF/u, "");
+  if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/u.test(normalized)) {
+    return false;
+  }
+
+  const len = normalized.length;
+  let i = 0;
+  while (i < len && isXmlWhitespace(normalized[i])) i++;
+
+  // Allow at most one leading <?xml ...?> declaration with safe pseudo-attributes
+  if (normalized.startsWith("<?xml", i) && i + 5 < len && isXmlWhitespace(normalized[i + 5])) {
+    const declEnd = normalized.indexOf("?>", i + 5);
+    if (declEnd === -1) return false;
+    const declBody = normalized.slice(i + 5, declEnd);
+    if (declBody.includes("<")) return false;
+    const pseudoRe = /\s*(?:version|encoding|standalone)\s*=\s*(?:"[^"<>]*"|'[^'<>]*')\s*/gu;
+    let consumed = 0;
+    for (const m of declBody.matchAll(pseudoRe)) {
+      if (m.index !== consumed) return false;
+      consumed = m.index + m[0].length;
+    }
+    if (consumed !== declBody.length) return false;
+    i = declEnd + 2;
+  }
+
+  const stack = [];
+  let rootSeen = false;
+
+  while (i < len) {
+    if (normalized[i] !== "<") {
+      const nextLt = normalized.indexOf("<", i);
+      const chunk = nextLt === -1 ? normalized.slice(i) : normalized.slice(i, nextLt);
+      if (chunk.includes("]]>")) return false;
+      const decoded = decodeXmlEntities(chunk);
+      if (decoded === null) return false;
+      if (decoded.trim().length > 0) {
+        if (stack.length === 0) return false;
+        if (!SAFE_SVG_TEXT_CONTAINERS.has(stack[stack.length - 1])) return false;
+      }
+      i = nextLt === -1 ? len : nextLt;
+      continue;
+    }
+
+    // XML comments: <!-- ... --> (reject '--' inside comment body per XML 1.0)
+    if (normalized.startsWith("<!--", i)) {
+      const end = normalized.indexOf("-->", i + 4);
+      if (end === -1) return false;
+      const body = normalized.slice(i + 4, end);
+      if (body.includes("--") || body.endsWith("-")) return false;
+      i = end + 3;
+      continue;
+    }
+
+    // Reject <!DOCTYPE, <!ENTITY, <![CDATA[, and any <?...?> processing instruction
+    if (normalized.startsWith("<!", i) || normalized.startsWith("<?", i)) {
+      return false;
+    }
+
+    // Closing tag: </name>
+    if (normalized.startsWith("</", i)) {
+      if (stack.length === 0) return false;
+      i += 2;
+      const nameStart = i;
+      while (i < len && !isXmlWhitespace(normalized[i]) && normalized[i] !== ">") i++;
+      const tagName = normalized.slice(nameStart, i);
+      if (!/^[A-Za-z_][A-Za-z0-9_.-]*$/u.test(tagName)) return false;
+      while (i < len && isXmlWhitespace(normalized[i])) i++;
+      if (normalized[i] !== ">") return false;
+      i++;
+      const expected = stack.pop();
+      if (expected !== tagName) return false;
+      continue;
+    }
+
+    // Opening or self-closing tag: <name ...> or <name .../>
+    if (rootSeen && stack.length === 0) return false;
+    i++; // consume '<'
+    const nameStart = i;
+    while (
+      i < len &&
+      !isXmlWhitespace(normalized[i]) &&
+      normalized[i] !== "/" &&
+      normalized[i] !== ">"
+    ) {
+      i++;
+    }
+    const tagName = normalized.slice(nameStart, i);
+    // Reject namespace prefixes (any ':') and non-allowlisted tags
+    if (!/^[A-Za-z_][A-Za-z0-9_.-]*$/u.test(tagName) || !SAFE_SVG_ELEMENTS.has(tagName)) {
+      return false;
+    }
+
+    const isRoot = !rootSeen;
+    if (isRoot) {
+      if (tagName !== "svg") return false;
+      rootSeen = true;
+    }
+
+    const seenAttrs = new Set();
+    let hasSvgXmlns = false;
+
+    while (i < len) {
+      const hadWs = i < len && isXmlWhitespace(normalized[i]);
+      while (i < len && isXmlWhitespace(normalized[i])) i++;
+      if (i >= len) return false;
+
+      if (normalized[i] === ">") {
+        if (isRoot && !hasSvgXmlns) return false;
+        i++;
+        stack.push(tagName);
+        if (stack.length > MAX_SVG_DEPTH) return false;
+        break;
+      }
+
+      if (normalized[i] === "/" && normalized[i + 1] === ">") {
+        if (isRoot && !hasSvgXmlns) return false;
+        i += 2;
+        break;
+      }
+
+      if (!hadWs) return false;
+
+      const attrStart = i;
+      while (
+        i < len &&
+        !isXmlWhitespace(normalized[i]) &&
+        normalized[i] !== "=" &&
+        normalized[i] !== "/" &&
+        normalized[i] !== ">"
+      ) {
+        i++;
+      }
+      const attrName = normalized.slice(attrStart, i);
+      // Reject namespace-prefixed attributes (including xmlns:*, xlink:*, x:href)
+      if (!/^[A-Za-z_][A-Za-z0-9_.-]*$/u.test(attrName)) return false;
+      if (seenAttrs.has(attrName)) return false;
+      seenAttrs.add(attrName);
+
+      if (attrName === "xmlns") {
+        if (!isRoot) return false;
+      } else if (!SAFE_SVG_ATTRS.has(attrName)) {
+        return false;
+      }
+
+      while (i < len && isXmlWhitespace(normalized[i])) i++;
+      if (normalized[i] !== "=") return false;
+      i++;
+      while (i < len && isXmlWhitespace(normalized[i])) i++;
+
+      const quote = normalized[i];
+      if (quote !== '"' && quote !== "'") return false;
+      i++;
+      const valStart = i;
+      while (i < len && normalized[i] !== quote) {
+        if (normalized[i] === "<") return false;
+        i++;
+      }
+      if (i >= len) return false;
+      const rawValue = normalized.slice(valStart, i);
+      i++; // consume closing quote
+
+      if (!isSafeSvgAttrValue(attrName, rawValue)) return false;
+      if (attrName === "xmlns") hasSvgXmlns = true;
+    }
+  }
+
+  return rootSeen && stack.length === 0;
 }
 
 /**
@@ -222,7 +557,7 @@ export function validateIconBytes(ext, bytes) {
         : {
             ok: false,
             reason:
-              "SVG icon failed takosumi-store safeSvg check (must be valid UTF-8 <svg> with no DOCTYPE/ENTITY, <script>, <foreignObject>, <style>, <use>, <image>, event handlers, href/xlink:href, or style attributes)",
+              "SVG icon failed safeSvg check (must be strict UTF-8 static <svg xmlns=\"http://www.w3.org/2000/svg\"> with no DOCTYPE/ENTITY/CDATA, namespace prefixes, active/SMIL elements, event handlers, href/style attributes, or external url() references)",
           };
     default:
       return { ok: false, reason: `Unsupported media type: ${mediaType}` };
@@ -291,12 +626,21 @@ export function normalizeManifestPath(raw) {
   return raw;
 }
 
-function isValidPinnedRawGithubUrl(rawUrl) {
+export function isValidPinnedRawGithubUrl(rawUrl) {
   if (typeof rawUrl !== "string" || rawUrl.length === 0 || rawUrl.length > MAX_MANIFEST_URL_CHARS) {
     return { ok: false, reason: "must be a non-empty ASCII URL <= 8192 chars" };
   }
   if (rawUrl.includes("?") || rawUrl.includes("#")) {
     return { ok: false, reason: "must not contain query string or fragment" };
+  }
+  if (rawUrl.includes("\\")) {
+    return { ok: false, reason: "must not contain backslash path separators" };
+  }
+  if (/%(?:2e|2f|5c)/iu.test(rawUrl)) {
+    return {
+      ok: false,
+      reason: "must not contain percent-encoded dot or path separator sequences (%2e/%2f/%5c)",
+    };
   }
   const m = RAW_GITHUB_PINNED_URL_RE.exec(rawUrl);
   if (!m) {
@@ -306,18 +650,140 @@ function isValidPinnedRawGithubUrl(rawUrl) {
         "must be pinned to https://raw.githubusercontent.com/<org>/<repo>/<40-hex-sha>/... (ASCII percent-encoded, no query/fragment)",
     };
   }
-  if (m[3] === ALL_ZERO_SHA40) {
+  const [, owner, repo, sha, pathPart] = m;
+  if (owner === "." || owner === ".." || repo === "." || repo === "..") {
+    return { ok: false, reason: "must not use dot-segments in owner or repository name" };
+  }
+  if (sha === ALL_ZERO_SHA40) {
     return { ok: false, reason: "uses placeholder all-zero commit SHA" };
   }
-  if (m[1] === "OWNER" && m[2] === "REPO") {
+  if (owner === "OWNER" && repo === "REPO") {
     return { ok: false, reason: "uses placeholder OWNER/REPO coordinates" };
   }
-  return { ok: true, owner: m[1], repo: m[2], sha: m[3], path: m[4] };
+  const segments = pathPart.split("/");
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === "..") {
+      return { ok: false, reason: "must not contain empty or dot path segments" };
+    }
+    let decoded;
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch {
+      return { ok: false, reason: "contains invalid percent-encoding in URL path" };
+    }
+    if (
+      !decoded ||
+      decoded === "." ||
+      decoded === ".." ||
+      decoded.includes("/") ||
+      decoded.includes("\\")
+    ) {
+      return { ok: false, reason: "must not contain dot-segment or separator traversal" };
+    }
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { ok: false, reason: "is not a valid URL" };
+  }
+  if (
+    parsed.href !== rawUrl ||
+    parsed.origin !== "https://raw.githubusercontent.com" ||
+    parsed.pathname !== `/${owner}/${repo}/${sha}/${pathPart}`
+  ) {
+    return {
+      ok: false,
+      reason: "must be canonically normalized (URL normalization must not alter owner, repo, SHA, or path)",
+    };
+  }
+  return { ok: true, owner, repo, sha, path: pathPart };
 }
 
 function isInsideOrEqualDir(parentDir, targetPath) {
   const rel = path.relative(parentDir, targetPath);
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+/**
+ * Walks every path segment from `realRootDir` using `lstatSync`, rejecting any
+ * symlink component (ancestor or leaf) and verifying canonical containment inside
+ * `realRootDir`.
+ */
+function resolveSafePathInsideRoot(realRootDir, relPath, { expectedType = null } = {}) {
+  if (typeof relPath !== "string" || relPath.length === 0) {
+    return { ok: false, exists: false, reason: "invalid_path", absPath: realRootDir };
+  }
+  const normalized = relPath === "." ? "" : relPath.replaceAll("\\", "/");
+  if (normalized.startsWith("/") || normalized.includes("\0")) {
+    return { ok: false, exists: false, reason: "invalid_path", absPath: realRootDir };
+  }
+
+  let cur = realRootDir;
+  let lst;
+  try {
+    lst = lstatSync(cur);
+  } catch {
+    return { ok: false, exists: false, reason: "missing", absPath: cur };
+  }
+
+  if (normalized !== "") {
+    const segments = normalized.split("/");
+    let walked = "";
+    for (const seg of segments) {
+      if (!seg || seg === "." || seg === "..") {
+        return { ok: false, exists: false, reason: "invalid_path", absPath: cur };
+      }
+      walked = walked ? `${walked}/${seg}` : seg;
+      cur = path.join(cur, seg);
+      try {
+        lst = lstatSync(cur);
+      } catch (err) {
+        if (err && (err.code === "ENOENT" || err.code === "ENOTDIR")) {
+          return { ok: false, exists: false, reason: "missing", absPath: cur };
+        }
+        return {
+          ok: false,
+          exists: false,
+          reason: "io_error",
+          message: err instanceof Error ? err.message : String(err),
+          absPath: cur,
+        };
+      }
+      if (lst.isSymbolicLink()) {
+        return {
+          ok: false,
+          exists: true,
+          reason: "symlink",
+          symlinkAt: walked,
+          absPath: cur,
+        };
+      }
+    }
+  }
+
+  let realTarget;
+  try {
+    realTarget = realpathSync(cur);
+  } catch (err) {
+    return {
+      ok: false,
+      exists: false,
+      reason: "io_error",
+      message: err instanceof Error ? err.message : String(err),
+      absPath: cur,
+    };
+  }
+  if (!isInsideOrEqualDir(realRootDir, realTarget)) {
+    return { ok: false, exists: true, reason: "outside_root", absPath: cur, realPath: realTarget };
+  }
+  if (expectedType === "file" && !lst.isFile()) {
+    return { ok: false, exists: true, reason: "not_file", absPath: cur, realPath: realTarget, stat: lst };
+  }
+  if (expectedType === "dir" && !lst.isDirectory()) {
+    return { ok: false, exists: true, reason: "not_dir", absPath: cur, realPath: realTarget, stat: lst };
+  }
+  return { ok: true, exists: true, absPath: cur, realPath: realTarget, stat: lst };
 }
 
 function sha256Buffer(buf) {
@@ -650,14 +1116,194 @@ function resourceHasCreateBeforeDestroy(tokens, bodyStart, bodyEnd) {
   return false;
 }
 
+function isOpenTofuOverrideFile(name) {
+  const lower = name.toLowerCase();
+  return (
+    lower === "override.tf" ||
+    lower === "override.tofu" ||
+    lower === "override.tf.json" ||
+    lower === "override.tofu.json" ||
+    lower.endsWith("_override.tf") ||
+    lower.endsWith("_override.tofu") ||
+    lower.endsWith("_override.tf.json") ||
+    lower.endsWith("_override.tofu.json")
+  );
+}
+
+function isOpenTofuJsonFile(name) {
+  const lower = name.toLowerCase();
+  return lower.endsWith(".tf.json") || lower.endsWith(".tofu.json");
+}
+
+function isAutoLoadedTfvarsFile(name) {
+  const lower = name.toLowerCase();
+  return (
+    lower === "terraform.tfvars" ||
+    lower === "terraform.tfvars.json" ||
+    lower.endsWith(".auto.tfvars") ||
+    lower.endsWith(".auto.tfvars.json")
+  );
+}
+
+function isAllowedEdgeProviderSource(rawSource) {
+  if (typeof rawSource !== "string") return false;
+  const normalized = rawSource.trim().toLowerCase();
+  return (
+    normalized === ALLOWED_OPENTOFU_PROVIDER ||
+    normalized === ALLOWED_OPENTOFU_PROVIDER_SHORTHAND
+  );
+}
+
+function extractRequiredProviders(tokens, bodyStart, bodyEnd, relFile, declaredSources, allowedNames, securityErrors) {
+  let i = bodyStart;
+  while (i < bodyEnd) {
+    const tok = tokens[i];
+    if (
+      tok.type === "ident" &&
+      tok.value === "required_providers" &&
+      tokens[i + 1]?.type === "punct" &&
+      tokens[i + 1].value === "{"
+    ) {
+      const rpClose = findMatchingBrace(tokens, i + 1);
+      if (rpClose !== -1 && rpClose < bodyEnd) {
+        let j = i + 2;
+        while (j < rpClose) {
+          const nameTok = tokens[j];
+          if (
+            isHclLabelToken(nameTok) &&
+            tokens[j + 1]?.type === "punct" &&
+            tokens[j + 1].value === "=" &&
+            tokens[j + 2]?.type === "punct" &&
+            tokens[j + 2].value === "{"
+          ) {
+            const objClose = findMatchingBrace(tokens, j + 2);
+            if (objClose !== -1 && objClose < rpClose) {
+              const srcAttr = getDirectStringAttr(tokens, j + 3, objClose, "source");
+              if (!srcAttr.present || typeof srcAttr.value !== "string" || !srcAttr.value.trim()) {
+                securityErrors.push(
+                  `${relFile}:${nameTok.line}: required_providers.${nameTok.value} must declare a static string source "${ALLOWED_OPENTOFU_PROVIDER}"`,
+                );
+                declaredSources.set(nameTok.value, "<missing>");
+              } else {
+                declaredSources.set(nameTok.value, srcAttr.value);
+                if (isAllowedEdgeProviderSource(srcAttr.value)) {
+                  allowedNames.add(nameTok.value);
+                } else {
+                  securityErrors.push(
+                    `${relFile}:${srcAttr.line ?? nameTok.line}: disallowed OpenTofu provider "${srcAttr.value}" in required_providers.${nameTok.value} (only "${ALLOWED_OPENTOFU_PROVIDER}" is allowed)`,
+                  );
+                }
+              }
+              j = objClose + 1;
+              continue;
+            }
+          }
+          if (tokens[j].type === "punct" && tokens[j].value === "{") {
+            const innerClose = findMatchingBrace(tokens, j);
+            if (innerClose !== -1 && innerClose < rpClose) {
+              j = innerClose + 1;
+              continue;
+            }
+          }
+          j++;
+        }
+        i = rpClose + 1;
+        continue;
+      }
+    }
+    if (tok.type === "punct" && tok.value === "{") {
+      const closeIdx = findMatchingBrace(tokens, i);
+      if (closeIdx !== -1 && closeIdx < bodyEnd) {
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+    i++;
+  }
+}
+
+function getDirectProviderRefAttr(tokens, bodyStart, bodyEnd) {
+  let depth = 0;
+  for (let i = bodyStart; i < bodyEnd; i++) {
+    const tok = tokens[i];
+    if (tok.type === "punct" && (tok.value === "{" || tok.value === "[" || tok.value === "(")) {
+      depth++;
+      continue;
+    }
+    if (tok.type === "punct" && (tok.value === "}" || tok.value === "]" || tok.value === ")")) {
+      depth--;
+      continue;
+    }
+    if (depth === 0 && tok.type === "ident" && tok.value === "provider") {
+      const eq = tokens[i + 1];
+      const val = tokens[i + 2];
+      if (eq?.type === "punct" && eq.value === "=") {
+        if (val?.type === "ident") {
+          return { present: true, name: val.value, line: val.line };
+        }
+        return { present: true, name: null, line: tok.line };
+      }
+    }
+  }
+  return { present: false, name: null, line: null };
+}
+
+function providerPrefixFromResourceType(typeName) {
+  const idx = typeName.indexOf("_");
+  return idx === -1 ? typeName : typeName.slice(0, idx);
+}
+
 /**
- * Selects OpenTofu configuration files in a directory following OpenTofu extension
- * precedence: `.tofu` overrides `.tf` when both share the same basename.
+ * Validates `.terraform.lock.hcl` using the HCL lexer and ensures every declared
+ * provider block is strictly `registry.opentofu.org/takos-inc/edge`.
+ */
+export function validateLockfileContent(lockContent) {
+  const { codeTokens } = scanHcl(lockContent);
+  const providers = [];
+  const errors = [];
+  let i = 0;
+  while (i < codeTokens.length) {
+    const tok = codeTokens[i];
+    if (tok.type === "ident" && tok.value === "provider") {
+      const addrTok = codeTokens[i + 1];
+      const openTok = codeTokens[i + 2];
+      if (addrTok?.type === "string" && openTok?.type === "punct" && openTok.value === "{") {
+        const closeIdx = findMatchingBrace(codeTokens, i + 2);
+        if (closeIdx !== -1) {
+          providers.push(addrTok.value);
+          if (addrTok.value.toLowerCase() !== ALLOWED_OPENTOFU_PROVIDER) {
+            errors.push(
+              `declares disallowed provider "${addrTok.value}" (only "${ALLOWED_OPENTOFU_PROVIDER}" is allowed)`,
+            );
+          }
+          i = closeIdx + 1;
+          continue;
+        }
+      }
+      errors.push(`contains malformed provider lock block at line ${tok.line}`);
+      break;
+    }
+    errors.push(`contains unexpected top-level token "${tok.value}" at line ${tok.line}`);
+    break;
+  }
+  if (providers.length === 0 && errors.length === 0) {
+    errors.push("does not contain a valid provider lock block");
+  }
+  return { ok: errors.length === 0 && providers.length > 0, providers, errors };
+}
+
+/**
+ * Selects regular OpenTofu configuration files in a directory following OpenTofu
+ * extension precedence: `.tofu` overrides `.tf` when both share the same basename.
+ * Excludes override files (`override.tf`, `*_override.tf`, etc.) and JSON configs.
  */
 export function selectOpenTofuFiles(dir) {
   const entries = readdirSync(dir, { withFileTypes: true }).filter((e) => e.isFile());
   const byStem = new Map();
   for (const entry of entries) {
+    if (isOpenTofuOverrideFile(entry.name) || isOpenTofuJsonFile(entry.name)) {
+      continue;
+    }
     if (entry.name.endsWith(".tofu")) {
       const stem = entry.name.slice(0, -".tofu".length);
       byStem.set(stem, entry.name);
@@ -676,22 +1322,128 @@ export function analyzeTfFiles(moduleDir, realRootDir = null) {
   const variables = new Map(); // name -> { file, line, hasDefault, defaultValue }
   const rotatableResources = []; // { file, line, type, name, hasCreateBeforeDestroy }
   const volatileCalls = []; // { file, line, fn }
+  const securityErrors = []; // disallowed files, symlinks, untrusted providers/modules, duplicates
+  const disallowedFiles = [];
   const visitedDirs = new Set();
 
   function scanDirectory(dir, relPrefix, isRootModule) {
-    const realDir = realpathSync(dir);
+    let realDir;
+    try {
+      realDir = realpathSync(dir);
+    } catch (err) {
+      securityErrors.push(
+        `Cannot resolve OpenTofu directory "${relPrefix || "."}": ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return 0;
+    }
+    if (realRootDir && !isInsideOrEqualDir(realRootDir, realDir)) {
+      securityErrors.push(
+        `OpenTofu module directory "${relPrefix || "."}" resolves outside repository root`,
+      );
+      return 0;
+    }
     if (visitedDirs.has(realDir)) return 0;
     visitedDirs.add(realDir);
 
-    const fileNames = selectOpenTofuFiles(dir);
-    const localModuleSources = [];
+    const rawEntries = readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    );
+    const byStem = new Map();
+    for (const entry of rawEntries) {
+      const abs = path.join(dir, entry.name);
+      const relFile = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      const lst = lstatSync(abs);
+      if (lst.isSymbolicLink()) {
+        securityErrors.push(`${relFile}: symlinks are not allowed inside OpenTofu modules`);
+        continue;
+      }
+      if (!lst.isFile()) continue;
 
+      if (isOpenTofuOverrideFile(entry.name)) {
+        disallowedFiles.push(relFile);
+        securityErrors.push(
+          `${relFile}: OpenTofu override files (override.tf / *_override.tf / *.tf.json) are not allowed`,
+        );
+        continue;
+      }
+      if (isOpenTofuJsonFile(entry.name)) {
+        disallowedFiles.push(relFile);
+        securityErrors.push(
+          `${relFile}: OpenTofu JSON configuration files (.tf.json / .tofu.json) are not allowed`,
+        );
+        continue;
+      }
+      if (isAutoLoadedTfvarsFile(entry.name)) {
+        disallowedFiles.push(relFile);
+        securityErrors.push(
+          `${relFile}: auto-loaded OpenTofu variable files (terraform.tfvars / *.auto.tfvars) are not allowed`,
+        );
+        continue;
+      }
+
+      if (entry.name.endsWith(".tofu")) {
+        const stem = entry.name.slice(0, -".tofu".length);
+        byStem.set(stem, entry.name);
+      } else if (entry.name.endsWith(".tf")) {
+        const stem = entry.name.slice(0, -".tf".length);
+        if (!byStem.has(stem)) {
+          byStem.set(stem, entry.name);
+        }
+      }
+    }
+
+    const fileNames = [...byStem.values()].sort((a, b) => a.localeCompare(b));
+    const parsedFiles = [];
+    const declaredProviderSources = new Map();
+    const allowedEdgeProviderNames = new Set();
+
+    // Pass 1: tokenize files and collect required_providers declarations across this module directory
     for (const fileName of fileNames) {
       const relFile = relPrefix ? `${relPrefix}/${fileName}` : fileName;
       const abs = path.join(dir, fileName);
       const source = readFileSync(abs, "utf8");
       const { codeTokens, exprTokens } = scanHcl(source);
+      parsedFiles.push({ relFile, codeTokens, exprTokens });
 
+      let i = 0;
+      while (i < codeTokens.length) {
+        const tok = codeTokens[i];
+        if (
+          tok.type === "ident" &&
+          tok.value === "terraform" &&
+          codeTokens[i + 1]?.type === "punct" &&
+          codeTokens[i + 1].value === "{"
+        ) {
+          const closeIdx = findMatchingBrace(codeTokens, i + 1);
+          if (closeIdx !== -1) {
+            extractRequiredProviders(
+              codeTokens,
+              i + 2,
+              closeIdx,
+              relFile,
+              declaredProviderSources,
+              allowedEdgeProviderNames,
+              securityErrors,
+            );
+            i = closeIdx + 1;
+            continue;
+          }
+        }
+        if (tok.type === "punct" && tok.value === "{") {
+          const closeIdx = findMatchingBrace(codeTokens, i);
+          if (closeIdx !== -1) {
+            i = closeIdx + 1;
+            continue;
+          }
+        }
+        i++;
+      }
+    }
+
+    const localModuleSources = [];
+
+    // Pass 2: inspect outputs, variables, providers, resources, data/ephemeral blocks, modules, volatile calls
+    for (const { relFile, codeTokens, exprTokens } of parsedFiles) {
       let i = 0;
       while (i < codeTokens.length) {
         const tok = codeTokens[i];
@@ -702,6 +1454,12 @@ export function analyzeTfFiles(moduleDir, realRootDir = null) {
             const closeIdx = findMatchingBrace(codeTokens, i + 2);
             if (closeIdx !== -1) {
               if (isRootModule) {
+                if (outputs.has(nameTok.value)) {
+                  const prev = outputs.get(nameTok.value);
+                  securityErrors.push(
+                    `${relFile}:${tok.line}: duplicate output "${nameTok.value}" (already declared in ${prev.file}:${prev.line})`,
+                  );
+                }
                 const sensitive = hasDirectBooleanAttr(
                   codeTokens,
                   i + 3,
@@ -734,6 +1492,12 @@ export function analyzeTfFiles(moduleDir, realRootDir = null) {
             const closeIdx = findMatchingBrace(codeTokens, i + 2);
             if (closeIdx !== -1) {
               if (isRootModule) {
+                if (variables.has(nameTok.value)) {
+                  const prev = variables.get(nameTok.value);
+                  securityErrors.push(
+                    `${relFile}:${tok.line}: duplicate variable "${nameTok.value}" (already declared in ${prev.file}:${prev.line})`,
+                  );
+                }
                 const def = getDirectStringAttr(codeTokens, i + 3, closeIdx, "default");
                 variables.set(nameTok.value, {
                   file: relFile,
@@ -746,7 +1510,25 @@ export function analyzeTfFiles(moduleDir, realRootDir = null) {
               continue;
             }
           }
-        } else if (tok.type === "ident" && tok.value === "resource") {
+        } else if (tok.type === "ident" && tok.value === "provider") {
+          const nameTok = codeTokens[i + 1];
+          const openTok = codeTokens[i + 2];
+          if (isHclLabelToken(nameTok) && openTok?.type === "punct" && openTok.value === "{") {
+            const closeIdx = findMatchingBrace(codeTokens, i + 2);
+            if (closeIdx !== -1) {
+              if (!allowedEdgeProviderNames.has(nameTok.value)) {
+                securityErrors.push(
+                  `${relFile}:${tok.line}: disallowed provider block "${nameTok.value}" (must map to "${ALLOWED_OPENTOFU_PROVIDER}" in terraform.required_providers)`,
+                );
+              }
+              i = closeIdx + 1;
+              continue;
+            }
+          }
+        } else if (
+          tok.type === "ident" &&
+          (tok.value === "resource" || tok.value === "data" || tok.value === "ephemeral")
+        ) {
           const typeTok = codeTokens[i + 1];
           const nameTok = codeTokens[i + 2];
           const openTok = codeTokens[i + 3];
@@ -758,7 +1540,16 @@ export function analyzeTfFiles(moduleDir, realRootDir = null) {
           ) {
             const closeIdx = findMatchingBrace(codeTokens, i + 3);
             if (closeIdx !== -1) {
-              if (ROTATABLE_EDGE_RESOURCES.has(typeTok.value)) {
+              const explicitProvider = getDirectProviderRefAttr(codeTokens, i + 4, closeIdx);
+              const providerLocalName = explicitProvider.present
+                ? explicitProvider.name
+                : providerPrefixFromResourceType(typeTok.value);
+              if (!providerLocalName || !allowedEdgeProviderNames.has(providerLocalName)) {
+                securityErrors.push(
+                  `${relFile}:${tok.line}: ${tok.value} "${typeTok.value}"."${nameTok.value}" uses disallowed provider "${providerLocalName ?? "<dynamic>"}" (only "${ALLOWED_OPENTOFU_PROVIDER}" is allowed)`,
+                );
+              }
+              if (tok.value === "resource" && ROTATABLE_EDGE_RESOURCES.has(typeTok.value)) {
                 rotatableResources.push({
                   file: relFile,
                   line: tok.line,
@@ -782,12 +1573,21 @@ export function analyzeTfFiles(moduleDir, realRootDir = null) {
             const closeIdx = findMatchingBrace(codeTokens, i + 2);
             if (closeIdx !== -1) {
               const srcAttr = getDirectStringAttr(codeTokens, i + 3, closeIdx, "source");
-              if (
-                srcAttr.present &&
-                typeof srcAttr.value === "string" &&
-                (srcAttr.value.startsWith("./") || srcAttr.value.startsWith("../"))
-              ) {
-                localModuleSources.push(srcAttr.value);
+              if (!srcAttr.present || typeof srcAttr.value !== "string" || !srcAttr.value.trim()) {
+                securityErrors.push(
+                  `${relFile}:${tok.line}: module "${nameTok.value}" must declare a static string source`,
+                );
+              } else if (srcAttr.value.startsWith("./") || srcAttr.value.startsWith("../")) {
+                localModuleSources.push({
+                  source: srcAttr.value,
+                  file: relFile,
+                  line: srcAttr.line ?? tok.line,
+                  name: nameTok.value,
+                });
+              } else if (!ALLOWED_OFFICIAL_REMOTE_MODULE_RE.test(srcAttr.value)) {
+                securityErrors.push(
+                  `${relFile}:${srcAttr.line ?? tok.line}: module "${nameTok.value}" uses disallowed remote source ${JSON.stringify(srcAttr.value)} (use a vendored local ./modules/... path or a pinned takos-inc/takoform-edge-modules tag/commit)`,
+                );
               }
               i = closeIdx + 1;
               continue;
@@ -817,15 +1617,41 @@ export function analyzeTfFiles(moduleDir, realRootDir = null) {
       }
     }
 
-    // Recursively inspect vendored local submodules for rotatable resources & volatile functions
-    for (const relModSource of localModuleSources) {
-      const childAbs = path.resolve(dir, relModSource);
-      if (existsSync(childAbs) && statSync(childAbs).isDirectory()) {
-        const realChild = realpathSync(childAbs);
-        if (!realRootDir || isInsideOrEqualDir(realRootDir, realChild)) {
-          const childPrefix = path.relative(moduleDir, childAbs).replaceAll("\\", "/");
-          scanDirectory(childAbs, childPrefix, false);
+    // Recursively inspect vendored local submodules for rotatable resources, volatile calls, & safety
+    for (const modRef of localModuleSources) {
+      const childAbs = path.resolve(realDir, modRef.source);
+      if (realRootDir) {
+        const relFromRoot = path.relative(realRootDir, childAbs).replaceAll("\\", "/");
+        if (relFromRoot.startsWith("..") || path.isAbsolute(relFromRoot)) {
+          securityErrors.push(
+            `${modRef.file}:${modRef.line}: local module "${modRef.name}" (${modRef.source}) escapes repository root`,
+          );
+          continue;
         }
+        const safeMod = resolveSafePathInsideRoot(realRootDir, relFromRoot || ".", {
+          expectedType: "dir",
+        });
+        if (!safeMod.ok) {
+          const detail =
+            safeMod.reason === "symlink"
+              ? `traverses symlink at "${safeMod.symlinkAt}"`
+              : safeMod.reason === "outside_root"
+                ? "resolves outside repository root"
+                : "does not exist or is not a directory";
+          securityErrors.push(
+            `${modRef.file}:${modRef.line}: local module "${modRef.name}" (${modRef.source}) ${detail}`,
+          );
+          continue;
+        }
+        const childPrefix = path.relative(realpathSync(moduleDir), safeMod.absPath).replaceAll("\\", "/");
+        scanDirectory(safeMod.absPath, childPrefix, false);
+      } else if (existsSync(childAbs) && statSync(childAbs).isDirectory()) {
+        const childPrefix = path.relative(realpathSync(moduleDir), childAbs).replaceAll("\\", "/");
+        scanDirectory(childAbs, childPrefix, false);
+      } else {
+        securityErrors.push(
+          `${modRef.file}:${modRef.line}: local module "${modRef.name}" (${modRef.source}) does not exist or is not a directory`,
+        );
       }
     }
 
@@ -839,6 +1665,8 @@ export function analyzeTfFiles(moduleDir, realRootDir = null) {
     variables,
     rotatableResources,
     volatileCalls,
+    securityErrors,
+    disallowedFiles,
   };
 }
 
@@ -1238,14 +2066,35 @@ export function findForbiddenWorkerImports(source) {
 // Bundle-Specific Manifest Validation (Edge Forms 1.0.0)
 // ============================================================================
 
-function readJsonFile(absPath, label, errors, { rejectBom = false } = {}) {
-  if (!existsSync(absPath)) {
-    errors.push(`Missing required file: ${label}`);
+function readJsonFile(
+  realRootDir,
+  relPath,
+  label,
+  errors,
+  { rejectBom = false, maxBytes = MAX_MANIFEST_BYTES } = {},
+) {
+  const safe = resolveSafePathInsideRoot(realRootDir, relPath, { expectedType: "file" });
+  if (!safe.ok) {
+    if (safe.reason === "missing") {
+      errors.push(`Missing required file: ${label}`);
+    } else if (safe.reason === "symlink") {
+      errors.push(`${label} must not be a symlink or traverse a symlink (${safe.symlinkAt})`);
+    } else if (safe.reason === "outside_root") {
+      errors.push(`${label} resolves outside repository root`);
+    } else if (safe.reason === "not_file") {
+      errors.push(`${label} must be a regular file`);
+    } else {
+      errors.push(`Cannot read ${label}: ${safe.message ?? safe.reason}`);
+    }
+    return null;
+  }
+  if (safe.stat.size > maxBytes) {
+    errors.push(`${label} exceeds ${maxBytes}-byte cap (${safe.stat.size} > ${maxBytes} bytes)`);
     return null;
   }
   let buf;
   try {
-    buf = readFileSync(absPath);
+    buf = readFileSync(safe.absPath);
   } catch (err) {
     errors.push(`Cannot read ${label}: ${err.message}`);
     return null;
@@ -1300,19 +2149,35 @@ function checkBundleDirCaps(dirPath, label, errors) {
   return { files, totalBytes };
 }
 
-function checkManifestFile(manifestPath, manifestName, artifactsDir, allowLocal, errors) {
-  const lst = lstatSync(manifestPath);
-  if (lst.isSymbolicLink()) {
-    errors.push(`Manifest ${manifestName} must not be a symlink`);
+function checkManifestFile(realRootDir, relArtifactsDir, manifestName, allowLocal, errors) {
+  const relManifestPath = `${relArtifactsDir}/${manifestName}`;
+  const safeManifest = resolveSafePathInsideRoot(realRootDir, relManifestPath, {
+    expectedType: "file",
+  });
+  if (!safeManifest.ok) {
+    if (safeManifest.reason === "symlink") {
+      errors.push(
+        `Manifest ${manifestName} must not be a symlink or traverse a symlink (${safeManifest.symlinkAt})`,
+      );
+    } else if (safeManifest.reason === "outside_root") {
+      errors.push(`Manifest ${manifestName} resolves outside repository root`);
+    } else if (safeManifest.reason === "not_file") {
+      errors.push(`Manifest ${manifestName} must be a regular file`);
+    } else {
+      errors.push(`Cannot read manifest ${manifestName}: ${safeManifest.message ?? safeManifest.reason}`);
+    }
     return null;
   }
-  if (lst.size > MAX_MANIFEST_BYTES) {
+  if (safeManifest.stat.size > MAX_MANIFEST_BYTES) {
     errors.push(
-      `Manifest ${manifestName} exceeds 1 MiB cap (${lst.size} > ${MAX_MANIFEST_BYTES} bytes)`,
+      `Manifest ${manifestName} exceeds 1 MiB cap (${safeManifest.stat.size} > ${MAX_MANIFEST_BYTES} bytes)`,
     );
     return null;
   }
-  const loaded = readJsonFile(manifestPath, manifestName, errors, { rejectBom: true });
+  const loaded = readJsonFile(realRootDir, relManifestPath, manifestName, errors, {
+    rejectBom: true,
+    maxBytes: MAX_MANIFEST_BYTES,
+  });
   if (!loaded) return null;
   const { parsed: manifest, bytes: manifestBytes } = loaded;
   const manifestSha256 = sha256Buffer(manifestBytes);
@@ -1338,8 +2203,9 @@ function checkManifestFile(manifestPath, manifestName, artifactsDir, allowLocal,
 
   const seenPaths = new Map(); // path -> mediaType
   let totalLocalBytes = 0;
+  const maxEntriesToInspect = Math.min(manifest.files.length, MAX_BUNDLE_FILES);
 
-  for (let idx = 0; idx < manifest.files.length; idx++) {
+  for (let idx = 0; idx < maxEntriesToInspect; idx++) {
     const entry = manifest.files[idx];
     const prefix = `${manifestName}.files[${idx}]`;
     if (!isPlainObject(entry)) {
@@ -1412,43 +2278,59 @@ function checkManifestFile(manifestPath, manifestName, artifactsDir, allowLocal,
 
     // Cross-check digest, encoding, and size against local staged payload when present
     if (relPath) {
-      let localPayloadPath = null;
+      let localPayloadRel = null;
       if (manifestName === "worker-manifest.json") {
-        localPayloadPath = path.join(artifactsDir, "worker", relPath);
+        localPayloadRel = `${relArtifactsDir}/worker/${relPath}`;
       } else if (manifestName === "assets-manifest.json") {
-        localPayloadPath = path.join(artifactsDir, "assets", relPath);
+        localPayloadRel = `${relArtifactsDir}/assets/${relPath}`;
       } else if (manifestName === "schema-manifest.json") {
         const stripped = relPath.startsWith("migrations/")
           ? relPath.slice("migrations/".length)
           : relPath;
-        localPayloadPath = path.join(artifactsDir, "migrations", stripped);
+        localPayloadRel = `${relArtifactsDir}/migrations/${stripped}`;
       }
-      if (localPayloadPath && existsSync(localPayloadPath)) {
-        const payloadLst = lstatSync(localPayloadPath);
-        if (payloadLst.isSymbolicLink()) {
-          errors.push(`${prefix}: local staged file "${relPath}" must not be a symlink`);
-        } else if (payloadLst.isFile()) {
-          totalLocalBytes += payloadLst.size;
-          const payloadBuf = readFileSync(localPayloadPath);
-          if (typeof entry.sha256 === "string" && SHA256_HEX_RE.test(entry.sha256)) {
-            const actualDigest = sha256Buffer(payloadBuf);
-            if (actualDigest !== entry.sha256) {
-              errors.push(
-                `${prefix}.sha256 mismatch for local file "${relPath}": manifest has ${entry.sha256}, file on disk has ${actualDigest}`,
-              );
-            }
+      if (localPayloadRel) {
+        const safePayload = resolveSafePathInsideRoot(realRootDir, localPayloadRel, {
+          expectedType: "file",
+        });
+        if (!safePayload.ok) {
+          if (safePayload.reason === "symlink") {
+            errors.push(
+              `${prefix}: local staged file "${relPath}" must not be a symlink or traverse a symlink (${safePayload.symlinkAt})`,
+            );
+          } else if (safePayload.reason === "outside_root") {
+            errors.push(
+              `${prefix}: local staged file "${relPath}" resolves outside repository root`,
+            );
           }
-          // Strict UTF-8 without BOM required for Worker JS/text and SQL migrations
-          if (
-            (manifestName === "worker-manifest.json" &&
-              (entry.mediaType === "application/javascript+module" ||
-                entry.mediaType === "text/plain")) ||
-            manifestName === "schema-manifest.json"
-          ) {
-            if (!isValidStrictUtf8NoBom(payloadBuf)) {
-              errors.push(
-                `${prefix}: local file "${relPath}" must be valid UTF-8 with no leading BOM`,
-              );
+        } else {
+          totalLocalBytes += safePayload.stat.size;
+          if (safePayload.stat.size > MAX_BUNDLE_FILE_BYTES) {
+            errors.push(
+              `${prefix}: local staged file "${relPath}" exceeds 16 MiB per-file cap (${safePayload.stat.size} > ${MAX_BUNDLE_FILE_BYTES} bytes)`,
+            );
+          } else {
+            const payloadBuf = readFileSync(safePayload.absPath);
+            if (typeof entry.sha256 === "string" && SHA256_HEX_RE.test(entry.sha256)) {
+              const actualDigest = sha256Buffer(payloadBuf);
+              if (actualDigest !== entry.sha256) {
+                errors.push(
+                  `${prefix}.sha256 mismatch for local file "${relPath}": manifest has ${entry.sha256}, file on disk has ${actualDigest}`,
+                );
+              }
+            }
+            // Strict UTF-8 without BOM required for Worker JS/text and SQL migrations
+            if (
+              (manifestName === "worker-manifest.json" &&
+                (entry.mediaType === "application/javascript+module" ||
+                  entry.mediaType === "text/plain")) ||
+              manifestName === "schema-manifest.json"
+            ) {
+              if (!isValidStrictUtf8NoBom(payloadBuf)) {
+                errors.push(
+                  `${prefix}: local file "${relPath}" must be valid UTF-8 with no leading BOM`,
+                );
+              }
             }
           }
         }
@@ -1479,35 +2361,81 @@ function checkManifestFile(manifestPath, manifestName, artifactsDir, allowLocal,
 }
 
 // ============================================================================
-// OpenTofu CLI Checks (Read-Only)
+// OpenTofu CLI Checks (Read-Only, Provider-Allowlisted, Env-Scrubbed)
 // ============================================================================
 
-function runTofuChecks(moduleDir, hasLockfile, errors) {
-  const fmtRes = spawnSync("tofu", ["fmt", "-check", "-recursive"], {
-    cwd: moduleDir,
-    encoding: "utf8",
-  });
-  if (fmtRes.error) {
-    errors.push(`Failed to run "tofu fmt -check -recursive": ${fmtRes.error.message}`);
+function buildSandboxedTofuEnv({ tmpDataDir, tmpHomeDir, tmpWorkDir, cliConfigPath }) {
+  const env = {
+    PATH: process.env.PATH ?? "",
+    HOME: tmpHomeDir,
+    TMPDIR: tmpWorkDir,
+    TF_DATA_DIR: tmpDataDir,
+    TF_CLI_CONFIG_FILE: cliConfigPath,
+    TF_IN_AUTOMATION: "1",
+    CHECKPOINT_DISABLE: "1",
+  };
+  if (process.platform === "win32") {
+    if (process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot;
+    if (process.env.ComSpec) env.ComSpec = process.env.ComSpec;
+    env.USERPROFILE = tmpHomeDir;
+    env.TEMP = tmpWorkDir;
+    env.TMP = tmpWorkDir;
+  }
+  for (const key of [
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+  ]) {
+    if (process.env[key]) env[key] = process.env[key];
+  }
+  return env;
+}
+
+function runTofuChecks(moduleDir, canRunTofu, skipReason, errors) {
+  if (!canRunTofu) {
+    errors.push(
+      `Skipping "tofu fmt" / "tofu init" / "tofu validate" because ${skipReason} (verification never runs OpenTofu on unsafe or unverified configurations)`,
+    );
     return;
   }
-  if (fmtRes.status !== 0) {
-    const detail = (fmtRes.stdout || fmtRes.stderr || "").trim();
-    errors.push(
-      `"tofu fmt -check -recursive" failed in ${moduleDir}${detail ? `: ${detail}` : ""}`,
-    );
-  }
 
-  if (!hasLockfile) {
-    errors.push(
-      `Skipping "tofu init" / "tofu validate" because ${path.join(moduleDir, ".terraform.lock.hcl")} is missing (verification never mutates the working tree)`,
-    );
-    return;
-  }
+  const tmpRootDir = mkdtempSync(path.join(os.tmpdir(), "verify-edge-app-tofu-"));
+  const tmpDataDir = path.join(tmpRootDir, "data");
+  const tmpHomeDir = path.join(tmpRootDir, "home");
+  const tmpWorkDir = path.join(tmpRootDir, "tmp");
+  const cliConfigPath = path.join(tmpRootDir, "tofu.tfrc");
+  mkdirSync(tmpDataDir, { recursive: true });
+  mkdirSync(tmpHomeDir, { recursive: true });
+  mkdirSync(tmpWorkDir, { recursive: true });
+  writeFileSync(
+    cliConfigPath,
+    `provider_installation {\n  direct {\n    include = ["${ALLOWED_OPENTOFU_PROVIDER}"]\n  }\n}\n`,
+    "utf8",
+  );
+  const env = buildSandboxedTofuEnv({ tmpDataDir, tmpHomeDir, tmpWorkDir, cliConfigPath });
 
-  const tmpDataDir = mkdtempSync(path.join(os.tmpdir(), "verify-edge-app-tofu-"));
-  const env = { ...process.env, TF_DATA_DIR: tmpDataDir };
   try {
+    const fmtRes = spawnSync("tofu", ["fmt", "-check", "-recursive"], {
+      cwd: moduleDir,
+      env,
+      encoding: "utf8",
+    });
+    if (fmtRes.error) {
+      errors.push(`Failed to run "tofu fmt -check -recursive": ${fmtRes.error.message}`);
+      return;
+    }
+    if (fmtRes.status !== 0) {
+      const detail = (fmtRes.stdout || fmtRes.stderr || "").trim();
+      errors.push(
+        `"tofu fmt -check -recursive" failed in ${moduleDir}${detail ? `: ${detail}` : ""}`,
+      );
+    }
+
     const initArgs = ["init", "-backend=false", "-input=false", "-lockfile=readonly"];
     const initRes = spawnSync("tofu", initArgs, {
       cwd: moduleDir,
@@ -1538,7 +2466,7 @@ function runTofuChecks(moduleDir, hasLockfile, errors) {
       errors.push(`"tofu validate" failed:\n${detail}`);
     }
   } finally {
-    rmSync(tmpDataDir, { recursive: true, force: true });
+    rmSync(tmpRootDir, { recursive: true, force: true });
   }
 }
 
@@ -1576,16 +2504,18 @@ export function verifyEdgeApp(options = {}) {
   }
   const realRootDir = realpathSync(rootDir);
 
-  // 1. Read .well-known/takosumi.json and .well-known/tcs.json
+  // 1. Read .well-known/takosumi.json and .well-known/tcs.json (confined inside realRootDir, no symlinks)
   const takosumiLoaded = readJsonFile(
-    path.join(rootDir, ".well-known/takosumi.json"),
+    realRootDir,
+    ".well-known/takosumi.json",
     ".well-known/takosumi.json",
     errors,
   );
   const takosumiJson = takosumiLoaded?.parsed ?? null;
 
   const tcsLoaded = readJsonFile(
-    path.join(rootDir, ".well-known/tcs.json"),
+    realRootDir,
+    ".well-known/tcs.json",
     ".well-known/tcs.json",
     errors,
   );
@@ -1602,7 +2532,6 @@ export function verifyEdgeApp(options = {}) {
   }
 
   const effectiveModulePath = modulePath ?? "deploy/takoform-edge-v1";
-  const moduleDir = effectiveModulePath === "." ? rootDir : path.join(rootDir, effectiveModulePath);
 
   // 2. Validate .well-known/tcs.json
   if (tcsJson) {
@@ -1647,37 +2576,35 @@ export function verifyEdgeApp(options = {}) {
       }
     }
 
-    // Validate local iconUrl
+    // Validate local iconUrl (walking every path component with lstatSync)
     const iconRel = normalizeRepoRelativePath(tcsJson.iconUrl);
     if (!iconRel) {
       errors.push(
         `.well-known/tcs.json: iconUrl must be a safe repository-relative local file path (got ${JSON.stringify(tcsJson.iconUrl)})`,
       );
     } else {
-      const iconAbs = path.join(rootDir, iconRel);
-      if (!existsSync(iconAbs)) {
-        errors.push(`.well-known/tcs.json: iconUrl file does not exist: ${iconRel}`);
-      } else {
-        const lst = lstatSync(iconAbs);
-        if (lst.isSymbolicLink()) {
-          errors.push(`.well-known/tcs.json: iconUrl must not be a symlink: ${iconRel}`);
-        } else if (!lst.isFile()) {
-          errors.push(`.well-known/tcs.json: iconUrl must be a regular file: ${iconRel}`);
+      const safeIcon = resolveSafePathInsideRoot(realRootDir, iconRel, { expectedType: "file" });
+      if (!safeIcon.ok) {
+        if (safeIcon.reason === "missing") {
+          errors.push(`.well-known/tcs.json: iconUrl file does not exist: ${iconRel}`);
+        } else if (safeIcon.reason === "symlink") {
+          errors.push(
+            `.well-known/tcs.json: iconUrl must not be a symlink or traverse a symlink (${safeIcon.symlinkAt}): ${iconRel}`,
+          );
+        } else if (safeIcon.reason === "outside_root") {
+          errors.push(`.well-known/tcs.json: iconUrl resolves outside repository root: ${iconRel}`);
         } else {
-          const realIcon = realpathSync(iconAbs);
-          if (!isInsideOrEqualDir(realRootDir, realIcon)) {
-            errors.push(`.well-known/tcs.json: iconUrl resolves outside repository root: ${iconRel}`);
-          } else if (lst.size > MAX_ICON_BYTES) {
-            errors.push(
-              `.well-known/tcs.json: iconUrl "${iconRel}" exceeds 512 KiB cap (${lst.size} > ${MAX_ICON_BYTES} bytes)`,
-            );
-          } else {
-            const iconBytes = new Uint8Array(readFileSync(iconAbs));
-            const iconCheck = validateIconBytes(path.extname(iconRel), iconBytes);
-            if (!iconCheck.ok) {
-              errors.push(`.well-known/tcs.json: iconUrl "${iconRel}": ${iconCheck.reason}`);
-            }
-          }
+          errors.push(`.well-known/tcs.json: iconUrl must be a regular file: ${iconRel}`);
+        }
+      } else if (safeIcon.stat.size > MAX_ICON_BYTES) {
+        errors.push(
+          `.well-known/tcs.json: iconUrl "${iconRel}" exceeds 512 KiB cap (${safeIcon.stat.size} > ${MAX_ICON_BYTES} bytes)`,
+        );
+      } else {
+        const iconBytes = new Uint8Array(readFileSync(safeIcon.absPath));
+        const iconCheck = validateIconBytes(path.extname(iconRel), iconBytes);
+        if (!iconCheck.ok) {
+          errors.push(`.well-known/tcs.json: iconUrl "${iconRel}": ${iconCheck.reason}`);
         }
       }
     }
@@ -1687,35 +2614,62 @@ export function verifyEdgeApp(options = {}) {
     }
   }
 
-  // 3. Analyze OpenTofu module directory
+  // 3. Analyze OpenTofu module directory (confined inside realRootDir, zero symlinks)
   let tfAnalysis = null;
   let hasValidLockfile = false;
-  if (!existsSync(moduleDir) || !statSync(moduleDir).isDirectory()) {
-    errors.push(`OpenTofu module directory not found: ${effectiveModulePath}`);
-  } else {
-    const startErrCount = errors.length;
-    const lockPath = path.join(moduleDir, ".terraform.lock.hcl");
-    if (!existsSync(lockPath)) {
-      errors.push(`Missing required OpenTofu lockfile: ${effectiveModulePath}/.terraform.lock.hcl`);
+  const safeModuleDir = resolveSafePathInsideRoot(realRootDir, effectiveModulePath, {
+    expectedType: "dir",
+  });
+  if (!safeModuleDir.ok) {
+    if (safeModuleDir.reason === "symlink") {
+      errors.push(
+        `OpenTofu module directory "${effectiveModulePath}" must not be a symlink or traverse a symlink (${safeModuleDir.symlinkAt})`,
+      );
+    } else if (safeModuleDir.reason === "outside_root") {
+      errors.push(`OpenTofu module directory "${effectiveModulePath}" resolves outside repository root`);
     } else {
-      const lst = lstatSync(lockPath);
-      if (lst.isSymbolicLink() || !lst.isFile()) {
-        errors.push(`${effectiveModulePath}/.terraform.lock.hcl must be a regular file`);
+      errors.push(`OpenTofu module directory not found: ${effectiveModulePath}`);
+    }
+  } else {
+    const moduleDir = safeModuleDir.absPath;
+    const startErrCount = errors.length;
+    const relLockPath =
+      effectiveModulePath === "." ? ".terraform.lock.hcl" : `${effectiveModulePath}/.terraform.lock.hcl`;
+    const safeLock = resolveSafePathInsideRoot(realRootDir, relLockPath, {
+      expectedType: "file",
+    });
+    if (!safeLock.ok) {
+      if (safeLock.reason === "missing") {
+        errors.push(`Missing required OpenTofu lockfile: ${relLockPath}`);
+      } else if (safeLock.reason === "symlink") {
+        errors.push(`${relLockPath} must not be a symlink or traverse a symlink (${safeLock.symlinkAt})`);
+      } else if (safeLock.reason === "outside_root") {
+        errors.push(`${relLockPath} resolves outside repository root`);
       } else {
-        const lockContent = readFileSync(lockPath, "utf8");
-        if (!/provider\s+"[^"]+"\s*\{/u.test(lockContent)) {
-          errors.push(
-            `${effectiveModulePath}/.terraform.lock.hcl does not contain a valid provider lock block`,
-          );
-        } else {
-          hasValidLockfile = true;
+        errors.push(`${relLockPath} must be a regular file`);
+      }
+    } else if (safeLock.stat.size > MAX_MANIFEST_BYTES) {
+      errors.push(
+        `${relLockPath} exceeds 1 MiB cap (${safeLock.stat.size} > ${MAX_MANIFEST_BYTES} bytes)`,
+      );
+    } else {
+      const lockContent = readFileSync(safeLock.absPath, "utf8");
+      const lockValidation = validateLockfileContent(lockContent);
+      if (!lockValidation.ok) {
+        for (const lockErr of lockValidation.errors) {
+          errors.push(`${relLockPath} ${lockErr}`);
         }
+      } else {
+        hasValidLockfile = true;
       }
     }
 
     tfAnalysis = analyzeTfFiles(moduleDir, realRootDir);
     if (tfAnalysis.tfFileCount === 0) {
       errors.push(`No .tf or .tofu files found in ${effectiveModulePath}`);
+    }
+    for (const secErr of tfAnalysis.securityErrors) {
+      errors.push(`${effectiveModulePath}/${secErr}`);
     }
     for (const res of tfAnalysis.rotatableResources) {
       if (!res.hasCreateBeforeDestroy) {
@@ -1736,7 +2690,26 @@ export function verifyEdgeApp(options = {}) {
 
     if (runTofuValidate) {
       const tofuErrStart = errors.length;
-      runTofuChecks(moduleDir, hasValidLockfile, errors);
+      const moduleTreeSymlinks = [];
+      walkDirectoryNoSymlinks(moduleDir, "", moduleTreeSymlinks);
+      for (const s of moduleTreeSymlinks) {
+        errors.push(`${effectiveModulePath}/${s}: symlinks are not allowed inside OpenTofu module tree`);
+      }
+
+      const skipReasons = [];
+      if (!hasValidLockfile) skipReasons.push(`${relLockPath} is missing or invalid`);
+      if (tfAnalysis.tfFileCount === 0) skipReasons.push("no valid .tf/.tofu files were found");
+      if (tfAnalysis.securityErrors.length > 0) {
+        skipReasons.push("OpenTofu safety checks failed (disallowed files, providers, modules, or symlinks)");
+      }
+      if (moduleTreeSymlinks.length > 0) {
+        skipReasons.push("symlinks exist inside the OpenTofu module directory");
+      }
+      if (tcsJson && tcsJson.provider !== "edge") {
+        skipReasons.push('.well-known/tcs.json provider is not "edge"');
+      }
+
+      runTofuChecks(moduleDir, skipReasons.length === 0, skipReasons.join("; "), errors);
       if (errors.length === tofuErrStart) {
         checks.push(`${effectiveModulePath} tofu fmt & validate`);
       }
@@ -1908,85 +2881,142 @@ export function verifyEdgeApp(options = {}) {
   }
 
   // 5. Artifact caps, Worker purity, bundle-specific manifests, and pin consistency
-  const artifactsDir = path.join(moduleDir, "artifacts");
+  const relArtifactsDir =
+    effectiveModulePath === "." ? "artifacts" : `${effectiveModulePath}/artifacts`;
   const manifestDigests = new Map(); // manifestName -> sha256
 
-  if (existsSync(artifactsDir) && statSync(artifactsDir).isDirectory()) {
-    // 5a. Static assets caps
-    const assetsDir = path.join(artifactsDir, "assets");
-    if (existsSync(assetsDir) && statSync(assetsDir).isDirectory()) {
-      const startErrCount = errors.length;
-      const { files, totalBytes } = checkBundleDirCaps(assetsDir, "artifacts/assets", errors);
-      if (errors.length === startErrCount) {
-        checks.push(`artifacts/assets caps (${files.length} files, ${totalBytes} bytes)`);
+  if (safeModuleDir.ok) {
+    const safeArtifactsDir = resolveSafePathInsideRoot(realRootDir, relArtifactsDir, {
+      expectedType: "dir",
+    });
+    if (!safeArtifactsDir.ok) {
+      if (safeArtifactsDir.reason === "symlink") {
+        errors.push(
+          `${relArtifactsDir} must not be a symlink or traverse a symlink (${safeArtifactsDir.symlinkAt})`,
+        );
+      } else if (safeArtifactsDir.reason === "outside_root") {
+        errors.push(`${relArtifactsDir} resolves outside repository root`);
       }
-    }
+    } else {
+      const artifactsDir = safeArtifactsDir.absPath;
 
-    // 5b. Worker caps & purity (zero node:* or bun:* imports)
-    const workerDir = path.join(artifactsDir, "worker");
-    if (existsSync(workerDir) && statSync(workerDir).isDirectory()) {
-      const startErrCount = errors.length;
-      const { files } = checkBundleDirCaps(workerDir, "artifacts/worker", errors);
-      let checkedScripts = 0;
-      for (const file of files) {
-        if (!WORKER_SCRIPT_EXTS.has(path.extname(file.rel).toLowerCase())) continue;
-        checkedScripts++;
-        const source = readFileSync(file.abs, "utf8");
-        const violations = findForbiddenWorkerImports(source);
-        for (const v of violations) {
+      // 5a. Static assets caps
+      const safeAssetsDir = resolveSafePathInsideRoot(realRootDir, `${relArtifactsDir}/assets`, {
+        expectedType: "dir",
+      });
+      if (!safeAssetsDir.ok) {
+        if (safeAssetsDir.reason === "symlink") {
           errors.push(
-            `artifacts/worker/${file.rel}:${v.line}: forbidden runtime import "${v.specifier}" (${v.kind}); Edge Workers must use pure Web Standards only`,
+            `artifacts/assets must not be a symlink or traverse a symlink (${safeAssetsDir.symlinkAt})`,
           );
+        } else if (safeAssetsDir.reason === "outside_root") {
+          errors.push("artifacts/assets resolves outside repository root");
         }
-      }
-      if (errors.length === startErrCount) {
-        checks.push(`artifacts/worker purity (${checkedScripts} script(s))`);
-      }
-    }
-
-    // 5c. Migrations dir caps
-    const migrationsDir = path.join(artifactsDir, "migrations");
-    if (existsSync(migrationsDir) && statSync(migrationsDir).isDirectory()) {
-      checkBundleDirCaps(migrationsDir, "artifacts/migrations", errors);
-    }
-
-    // 5d. Staged payloads without manifests (strict mode)
-    if (!allowLocal) {
-      for (const { manifestName, subdir } of MANIFEST_BINDINGS) {
-        const subDirPath = path.join(artifactsDir, subdir);
-        const manifestPath = path.join(artifactsDir, manifestName);
-        if (
-          existsSync(subDirPath) &&
-          statSync(subDirPath).isDirectory() &&
-          !existsSync(manifestPath)
-        ) {
-          errors.push(
-            `artifacts/${subdir}/ exists without ${manifestName} (run build-and-pin.mjs manifests & pin, or pass --allow-local during pre-pin dev)`,
-          );
-        }
-      }
-    }
-
-    // 5e. Manifest files (artifacts/*-manifest.json)
-    const manifestEntries = readdirSync(artifactsDir, { withFileTypes: true })
-      .filter((entry) => entry.name.endsWith("-manifest.json"))
-      .sort((a, b) => a.name.localeCompare(b.name));
-    if (manifestEntries.length > 0) {
-      const startErrCount = errors.length;
-      for (const entry of manifestEntries) {
-        const digest = checkManifestFile(
-          path.join(artifactsDir, entry.name),
-          entry.name,
-          artifactsDir,
-          allowLocal,
+      } else {
+        const startErrCount = errors.length;
+        const { files, totalBytes } = checkBundleDirCaps(
+          safeAssetsDir.absPath,
+          "artifacts/assets",
           errors,
         );
-        if (digest) {
-          manifestDigests.set(entry.name, digest);
+        if (errors.length === startErrCount) {
+          checks.push(`artifacts/assets caps (${files.length} files, ${totalBytes} bytes)`);
         }
       }
-      if (errors.length === startErrCount) {
-        checks.push(`artifacts manifests (${manifestEntries.length} file(s))`);
+
+      // 5b. Worker caps & purity (zero node:* or bun:* imports)
+      const safeWorkerDir = resolveSafePathInsideRoot(realRootDir, `${relArtifactsDir}/worker`, {
+        expectedType: "dir",
+      });
+      if (!safeWorkerDir.ok) {
+        if (safeWorkerDir.reason === "symlink") {
+          errors.push(
+            `artifacts/worker must not be a symlink or traverse a symlink (${safeWorkerDir.symlinkAt})`,
+          );
+        } else if (safeWorkerDir.reason === "outside_root") {
+          errors.push("artifacts/worker resolves outside repository root");
+        }
+      } else {
+        const startErrCount = errors.length;
+        const { files } = checkBundleDirCaps(safeWorkerDir.absPath, "artifacts/worker", errors);
+        let checkedScripts = 0;
+        for (const file of files) {
+          if (!WORKER_SCRIPT_EXTS.has(path.extname(file.rel).toLowerCase())) continue;
+          if (file.size > MAX_BUNDLE_FILE_BYTES) continue;
+          checkedScripts++;
+          const source = readFileSync(file.abs, "utf8");
+          const violations = findForbiddenWorkerImports(source);
+          for (const v of violations) {
+            errors.push(
+              `artifacts/worker/${file.rel}:${v.line}: forbidden runtime import "${v.specifier}" (${v.kind}); Edge Workers must use pure Web Standards only`,
+            );
+          }
+        }
+        if (errors.length === startErrCount) {
+          checks.push(`artifacts/worker purity (${checkedScripts} script(s))`);
+        }
+      }
+
+      // 5c. Migrations dir caps
+      const safeMigrationsDir = resolveSafePathInsideRoot(
+        realRootDir,
+        `${relArtifactsDir}/migrations`,
+        { expectedType: "dir" },
+      );
+      if (!safeMigrationsDir.ok) {
+        if (safeMigrationsDir.reason === "symlink") {
+          errors.push(
+            `artifacts/migrations must not be a symlink or traverse a symlink (${safeMigrationsDir.symlinkAt})`,
+          );
+        } else if (safeMigrationsDir.reason === "outside_root") {
+          errors.push("artifacts/migrations resolves outside repository root");
+        }
+      } else {
+        checkBundleDirCaps(safeMigrationsDir.absPath, "artifacts/migrations", errors);
+      }
+
+      // 5d. Staged payloads without manifests (strict mode)
+      if (!allowLocal) {
+        for (const { manifestName, subdir } of MANIFEST_BINDINGS) {
+          const safeSub = resolveSafePathInsideRoot(
+            realRootDir,
+            `${relArtifactsDir}/${subdir}`,
+            { expectedType: "dir" },
+          );
+          const safeManifest = resolveSafePathInsideRoot(
+            realRootDir,
+            `${relArtifactsDir}/${manifestName}`,
+            { expectedType: "file" },
+          );
+          if (safeSub.ok && !safeManifest.exists) {
+            errors.push(
+              `artifacts/${subdir}/ exists without ${manifestName} (run build-and-pin.mjs manifests & pin, or pass --allow-local during pre-pin dev)`,
+            );
+          }
+        }
+      }
+
+      // 5e. Manifest files (artifacts/*-manifest.json)
+      const manifestEntries = readdirSync(artifactsDir, { withFileTypes: true })
+        .filter((entry) => entry.name.endsWith("-manifest.json"))
+        .sort((a, b) => a.name.localeCompare(b.name));
+      if (manifestEntries.length > 0) {
+        const startErrCount = errors.length;
+        for (const entry of manifestEntries) {
+          const digest = checkManifestFile(
+            realRootDir,
+            relArtifactsDir,
+            entry.name,
+            allowLocal,
+            errors,
+          );
+          if (digest) {
+            manifestDigests.set(entry.name, digest);
+          }
+        }
+        if (errors.length === startErrCount) {
+          checks.push(`artifacts manifests (${manifestEntries.length} file(s))`);
+        }
       }
     }
   }
@@ -2002,19 +3032,29 @@ export function verifyEdgeApp(options = {}) {
       const shaDecl = tfAnalysis.variables.get(shaVar);
 
       if (manifestDigest) {
-        // Manifest exists on disk: deployment defaults MUST match it
-        if (urlDecl?.hasDefault) {
+        // Manifest exists on disk: declared deployment defaults MUST exist and match it
+        if (urlDecl) {
           checkedPins++;
-          const check = isValidPinnedRawGithubUrl(urlDecl.defaultValue);
-          if (!check.ok) {
+          if (!urlDecl.hasDefault) {
             errors.push(
-              `${effectiveModulePath}/${urlDecl.file}:${urlDecl.line}: variable "${urlVar}" default ${check.reason} (run build-and-pin.mjs pin or pass --allow-local)`,
+              `${effectiveModulePath}/${urlDecl.file}:${urlDecl.line}: variable "${urlVar}" is missing a pinned string default (run build-and-pin.mjs pin or pass --allow-local)`,
             );
+          } else {
+            const check = isValidPinnedRawGithubUrl(urlDecl.defaultValue);
+            if (!check.ok) {
+              errors.push(
+                `${effectiveModulePath}/${urlDecl.file}:${urlDecl.line}: variable "${urlVar}" default ${check.reason} (run build-and-pin.mjs pin or pass --allow-local)`,
+              );
+            }
           }
         }
-        if (shaDecl?.hasDefault) {
+        if (shaDecl) {
           checkedPins++;
-          if (shaDecl.defaultValue !== manifestDigest) {
+          if (!shaDecl.hasDefault) {
+            errors.push(
+              `${effectiveModulePath}/${shaDecl.file}:${shaDecl.line}: variable "${shaVar}" is missing a pinned SHA-256 default matching ${manifestName} (${manifestDigest}) — run build-and-pin.mjs pin`,
+            );
+          } else if (shaDecl.defaultValue !== manifestDigest) {
             errors.push(
               `${effectiveModulePath}/${shaDecl.file}:${shaDecl.line}: variable "${shaVar}" default (${JSON.stringify(shaDecl.defaultValue)}) does not match ${manifestName} sha256 (${manifestDigest}) — run build-and-pin.mjs pin`,
             );
@@ -2026,23 +3066,31 @@ export function verifyEdgeApp(options = {}) {
         errors.push(
           `Release verification (--require-pinned): ${effectiveModulePath} declares "${urlVar}"/"${shaVar}" but ${effectiveModulePath}/artifacts/${manifestName} does not exist`,
         );
-        if (urlDecl?.hasDefault) {
-          const check = isValidPinnedRawGithubUrl(urlDecl.defaultValue);
-          if (!check.ok) {
+        if (urlDecl) {
+          if (!urlDecl.hasDefault) {
             errors.push(
-              `${effectiveModulePath}/${urlDecl.file}:${urlDecl.line}: variable "${urlVar}" default ${check.reason}`,
+              `${effectiveModulePath}/${urlDecl.file}:${urlDecl.line}: variable "${urlVar}" is missing a pinned string default`,
             );
+          } else {
+            const check = isValidPinnedRawGithubUrl(urlDecl.defaultValue);
+            if (!check.ok) {
+              errors.push(
+                `${effectiveModulePath}/${urlDecl.file}:${urlDecl.line}: variable "${urlVar}" default ${check.reason}`,
+              );
+            }
           }
         }
-        if (
-          shaDecl?.hasDefault &&
-          (typeof shaDecl.defaultValue !== "string" ||
+        if (shaDecl) {
+          if (
+            !shaDecl.hasDefault ||
+            typeof shaDecl.defaultValue !== "string" ||
             !SHA256_HEX_RE.test(shaDecl.defaultValue) ||
-            shaDecl.defaultValue === "0".repeat(64))
-        ) {
-          errors.push(
-            `${effectiveModulePath}/${shaDecl.file}:${shaDecl.line}: variable "${shaVar}" default is not a pinned SHA-256 digest`,
-          );
+            shaDecl.defaultValue === "0".repeat(64)
+          ) {
+            errors.push(
+              `${effectiveModulePath}/${shaDecl.file}:${shaDecl.line}: variable "${shaVar}" default is not a pinned SHA-256 digest`,
+            );
+          }
         }
       }
     }

@@ -66,7 +66,7 @@ bun add file:../edge-kit
 
 ### 1.3 Implement `src/worker.ts` using `@takos-inc/edge-kit`
 
-Create `src/worker.ts` (replacing the starter `src/worker.mjs`). It preserves the full REST API expected by `public/app.js` (`GET /api/items`, `POST /api/items`, `DELETE /api/items/:id`) while upgrading `POST /mcp` to `@takos-inc/edge-kit@v0.1.0`:
+Create `src/worker.ts` (replacing the starter `src/worker.mjs`). It upgrades `POST /mcp` to `@takos-inc/edge-kit@v0.1.0` and enforces the **same fail-closed authentication, `Origin`, and `Content-Type` guards** on `/api/items` (`GET /api/items`, `POST /api/items`, `DELETE /api/items/:id`) so the REST API never exposes the shared `items` SQLite table unauthenticated:
 
 ```ts
 import {
@@ -119,6 +119,27 @@ function isLoopbackHttp(raw: string | undefined): boolean {
   }
 }
 
+function isAllowedOrigin(request: Request, expectedOrigin: string): boolean {
+  const secFetchSite = request.headers.get("sec-fetch-site");
+  if (secFetchSite && secFetchSite.trim().toLowerCase() === "cross-site") {
+    return false;
+  }
+  const originHeader = request.headers.get("origin");
+  if (originHeader === null) return true;
+  if (originHeader.trim().toLowerCase() === "null") return false;
+  try {
+    return new URL(originHeader).origin === expectedOrigin;
+  } catch {
+    return false;
+  }
+}
+
+function hasJsonContentType(request: Request): boolean {
+  const raw = request.headers.get("content-type");
+  if (!raw) return false;
+  return raw.split(";", 1)[0].trim().toLowerCase() === "application/json";
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -127,6 +148,31 @@ export default {
     const allowInsecureLocalhost =
       isLoopbackHttp(env.OIDC_ISSUER_URL) && isLoopbackHttp(origin);
     const db = createEdgeSqliteClient(env.DB);
+
+    const authorize = (req: Request) =>
+      authenticateRequest(req, {
+        ...(env.MCP_AUTH_TOKEN ? { staticToken: env.MCP_AUTH_TOKEN } : {}),
+        ...(env.OIDC_ISSUER_URL && env.APP_WORKSPACE_ID && env.APP_CAPSULE_ID
+          ? {
+              interfaceOAuth: {
+                issuerUrl: env.OIDC_ISSUER_URL,
+                expectedAudience: `${origin}/mcp`,
+                workspaceId: env.APP_WORKSPACE_ID,
+                capsuleId: env.APP_CAPSULE_ID,
+                requiredScope: "mcp.invoke",
+                // Bypass positive cache on loopback so mcp:smoke verifies immediate 401 revocation
+                ...(!allowInsecureLocalhost ? { cache: tokenCache } : {}),
+                allowInsecureLocalhost,
+              },
+            }
+          : {}),
+        ...(env.OIDC_ISSUER_URL
+          ? {
+              resourceMetadataUrl: `${origin}/.well-known/oauth-protected-resource/mcp`,
+              scope: "mcp.invoke",
+            }
+          : {}),
+      });
 
     if (request.method === "GET" && url.pathname === "/healthz") {
       return jsonResponse({ ok: true, app: appTitle });
@@ -158,30 +204,7 @@ export default {
           title: appTitle,
         },
         ...(env.APP_URL ? { canonicalAppUrl: env.APP_URL } : {}),
-        authorize: (req) =>
-          authenticateRequest(req, {
-            ...(env.MCP_AUTH_TOKEN ? { staticToken: env.MCP_AUTH_TOKEN } : {}),
-            ...(env.OIDC_ISSUER_URL && env.APP_WORKSPACE_ID && env.APP_CAPSULE_ID
-              ? {
-                  interfaceOAuth: {
-                    issuerUrl: env.OIDC_ISSUER_URL,
-                    expectedAudience: `${origin}/mcp`,
-                    workspaceId: env.APP_WORKSPACE_ID,
-                    capsuleId: env.APP_CAPSULE_ID,
-                    requiredScope: "mcp.invoke",
-                    // Bypass positive cache on loopback so mcp:smoke verifies immediate 401 revocation
-                    ...(!allowInsecureLocalhost ? { cache: tokenCache } : {}),
-                    allowInsecureLocalhost,
-                  },
-                }
-              : {}),
-            ...(env.OIDC_ISSUER_URL
-              ? {
-                  resourceMetadataUrl: `${origin}/.well-known/oauth-protected-resource/mcp`,
-                  scope: "mcp.invoke",
-                }
-              : {}),
-          }),
+        authorize,
         tools: [
           {
             name: "list_items",
@@ -234,43 +257,60 @@ export default {
       return mcp(request);
     }
 
-    // REST API matching the scaffolded static UI in public/app.js
-    if (url.pathname === "/api/items" && request.method === "GET") {
-      const items = await db.query<NoteRow>(
-        "SELECT id, title, notes, created_at FROM items ORDER BY id DESC LIMIT 100",
-      );
-      return jsonResponse({ app: appTitle, items });
-    }
-
-    if (url.pathname === "/api/items" && request.method === "POST") {
-      const body = (await request.json().catch(() => null)) as {
-        title?: unknown;
-        notes?: unknown;
-      } | null;
-      const title = typeof body?.title === "string" ? body.title.trim() : "";
-      const notes = typeof body?.notes === "string" ? body.notes : "";
-      if (!title) {
-        return problemResponse({
-          status: 400,
-          title: "Bad Request",
-          detail: "title is required",
-        });
+    // Authenticated REST API protecting the shared `items` table (never expose unauthenticated!)
+    if (url.pathname === "/api/items" || url.pathname.startsWith("/api/items/")) {
+      if (!isAllowedOrigin(request, origin)) {
+        return problemResponse({ status: 403, title: "Forbidden", detail: "Invalid Origin" });
       }
-      const res = await db.execute<NoteRow>(
-        "INSERT INTO items (title, notes, created_at) VALUES (?1, ?2, ?3) RETURNING id, title, notes, created_at",
-        [title, notes, new Date().toISOString()],
-      );
-      return jsonResponse({ item: res.rows[0] ?? null }, 201);
-    }
-
-    if (url.pathname.startsWith("/api/items/") && request.method === "DELETE") {
-      const decoded = safeDecodePathParam(url.pathname.slice("/api/items/".length));
-      const id = decoded.ok ? Number(decoded.value) : Number.NaN;
-      if (!Number.isInteger(id) || id <= 0) {
-        return problemResponse({ status: 400, title: "Bad Request", detail: "invalid item id" });
+      const authResult = await authorize(request);
+      if (!authResult.ok) {
+        return authResult.response;
       }
-      await db.execute("DELETE FROM items WHERE id = ?1", [id]);
-      return jsonResponse({ ok: true, id });
+
+      if (url.pathname === "/api/items" && request.method === "GET") {
+        const items = await db.query<NoteRow>(
+          "SELECT id, title, notes, created_at FROM items ORDER BY id DESC LIMIT 100",
+        );
+        return jsonResponse({ app: appTitle, items });
+      }
+
+      if (url.pathname === "/api/items" && request.method === "POST") {
+        if (!hasJsonContentType(request)) {
+          return problemResponse({
+            status: 415,
+            title: "Unsupported Media Type",
+            detail: "Content-Type must be application/json",
+          });
+        }
+        const body = (await request.json().catch(() => null)) as {
+          title?: unknown;
+          notes?: unknown;
+        } | null;
+        const title = typeof body?.title === "string" ? body.title.trim() : "";
+        const notes = typeof body?.notes === "string" ? body.notes : "";
+        if (!title) {
+          return problemResponse({
+            status: 400,
+            title: "Bad Request",
+            detail: "title is required",
+          });
+        }
+        const res = await db.execute<NoteRow>(
+          "INSERT INTO items (title, notes, created_at) VALUES (?1, ?2, ?3) RETURNING id, title, notes, created_at",
+          [title, notes, new Date().toISOString()],
+        );
+        return jsonResponse({ item: res.rows[0] ?? null }, 201);
+      }
+
+      if (url.pathname.startsWith("/api/items/") && request.method === "DELETE") {
+        const decoded = safeDecodePathParam(url.pathname.slice("/api/items/".length));
+        const id = decoded.ok ? Number(decoded.value) : Number.NaN;
+        if (!Number.isInteger(id) || id <= 0) {
+          return problemResponse({ status: 400, title: "Bad Request", detail: "invalid item id" });
+        }
+        await db.execute("DELETE FROM items WHERE id = ?1", [id]);
+        return jsonResponse({ ok: true, id });
+      }
     }
 
     if (url.pathname.startsWith("/api/")) {
@@ -291,9 +331,9 @@ Key `@takos-inc/edge-kit@v0.1.0` details to keep straight:
 - `authenticateRequest` verifies `Authorization: Bearer taksrv_*` against `${issuerUrl}/oauth/userinfo` (optionally using the 30-second positive-only `tokenCache` in production) and checks `token_use === "interface_oauth"`, exact `aud`, `requiredScope`, `workspaceId`, and `capsuleId`.
 - **Do not pass `OIDC_OWNER_SUB` as `interfaceOAuth.ownerSub`:** `ownerSubject` from `identity.oidc` is derived pairwise for your app's OIDC browser client, whereas a workspace `InterfaceBinding` (`subject: { source: "installing_principal" }`) carries the installing principal's identity. Scoping `interfaceOAuth` by `workspaceId`, `capsuleId`, `expectedAudience`, and `requiredScope` authorizes every bound workspace principal without subject mismatches.
 
-### 1.4 Wire Takosumi v2.6 Workspace & OIDC inputs for production deploys
+### 1.4 Verify Takosumi v2.6 Workspace & OIDC inputs for production deploys
 
-To let Takosumi inject `APP_WORKSPACE_ID`, `APP_CAPSULE_ID`, and `OIDC_ISSUER_URL` automatically on workspace installation, append these optional variables to `deploy/takoform-edge-v1/variables.tf`:
+`create-takosumi-app --template sqlite-mcp` scaffolds `APP_WORKSPACE_ID`, `APP_CAPSULE_ID`, and `identity.oidc` inputs by default. Confirm `deploy/takoform-edge-v1/variables.tf` declares these five variables (add them if upgrading an older repository):
 
 ```hcl
 variable "app_workspace_id" {
@@ -496,7 +536,7 @@ OIDC_ISSUER_URL=http://127.0.0.1:8792 \
 bun run scripts/local-dev.ts
 ```
 
-Open `http://127.0.0.1:8787/` in a browser to verify the UI (`GET /api/items`, `POST /api/items`, `DELETE /api/items/:id`), or check `curl -fsS http://127.0.0.1:8787/healthz`.
+Check `curl -fsS http://127.0.0.1:8787/healthz` (unauthenticated requests to `/mcp` and `/api/items` fail closed with HTTP `401`; use a minted `taksrv_dev_*` bearer token or wire browser OIDC session cookies before exposing `/api/items` to the UI).
 
 ### 2.4 Register the `mcp.server` fixture and run `bun run mcp:smoke` (Terminal 3)
 

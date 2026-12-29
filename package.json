@@ -26,6 +26,7 @@
     "LICENSE"
   ],
   "scripts": {
+    "check": "node --check bin/create-takosumi-app.mjs && node --check scripts/verify-edge-app.mjs && node --check templates/starter-edge-app/scripts/build-and-pin.mjs && node --check templates/starter-edge-app/src/worker.mjs && tofu fmt -check -recursive && node --test tests/*.test.mjs && node scripts/verify-edge-app.mjs templates/starter-edge-app",
     "test": "node --test tests/*.test.mjs",
     "verify:starter": "node scripts/verify-edge-app.mjs templates/starter-edge-app"
   }

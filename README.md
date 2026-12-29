@@ -181,12 +181,12 @@ output "launch_url" { value = module.app.launch_url }
 
 ## Repository Validation (from a Git Checkout)
 
+Run `bun run check` or `npm run check` for syntax, formatting, tests and the starter template. It uses the installed Node.js and OpenTofu. To also validate against the actual providers, run the following commands.
+
 ```sh
-tofu fmt -check -recursive
 for dir in modules/* examples/*; do
   (cd "$dir" && tofu init -backend=false && tofu validate)
 done
-node --test tests/verify-and-scaffold.test.mjs
 ```
 
 ## License

@@ -315,7 +315,17 @@ function isSafeSvgAttrValue(attrName, rawValue) {
   if (attrName === "version") {
     return decoded === "1.0" || decoded === "1.1" || decoded === "2.0";
   }
+  // CSS escapes and comments can change the function name after this check.
+  // Presentation attributes do not need either; keep descriptive aria-labels intact.
+  if (attrName !== "aria-label" && /\\|\/\*/u.test(decoded)) return false;
   if (/(?:javascript|vbscript|data)\s*:|expression\s*\(|@import/iu.test(decoded)) {
+    return false;
+  }
+  if (
+    /(?:^|[^A-Za-z-])(?:-[A-Za-z]+-)?(?:image-set|image|cross-fade|src|element)\s*\(/iu.test(
+      decoded,
+    )
+  ) {
     return false;
   }
   if (/url\s*\(/iu.test(decoded)) {
@@ -818,11 +828,11 @@ function walkDirectoryNoSymlinks(dir, relPrefix = "", symlinksFound = []) {
 // ============================================================================
 
 function isHclIdentStart(ch) {
-  return (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_";
+  return ch === "_" || /^\p{ID_Start}$/u.test(ch);
 }
 
 function isHclIdentPart(ch) {
-  return isHclIdentStart(ch) || (ch >= "0" && ch <= "9") || ch === "-";
+  return ch === "-" || ch === "_" || /^\p{ID_Continue}$/u.test(ch);
 }
 
 function isHclLabelToken(tok) {
@@ -832,6 +842,7 @@ function isHclLabelToken(tok) {
 export function scanHcl(source) {
   const codeTokens = [];
   const exprTokens = [];
+  const errors = [];
   const n = source.length;
   let i = 0;
   let line = 1;
@@ -848,6 +859,7 @@ export function scanHcl(source) {
     i++; // consume opening "
     let value = "";
     let hasInterpolation = false;
+    let closed = false;
     while (i < n) {
       const ch = source[i];
       if (ch === "\n") {
@@ -858,13 +870,31 @@ export function scanHcl(source) {
       }
       if (ch === "\\") {
         const next = source[i + 1] ?? "";
-        if (next === "\n") line++;
-        value += next === "n" ? "\n" : next === "t" ? "\t" : next === "r" ? "\r" : next;
+        if (next === "u" || next === "U") {
+          const digits = next === "u" ? 4 : 8;
+          const hex = source.slice(i + 2, i + 2 + digits);
+          const cp = /^[0-9A-Fa-f]+$/u.test(hex) && hex.length === digits
+            ? Number.parseInt(hex, 16)
+            : -1;
+          if (cp < 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+            errors.push(`invalid Unicode escape in HCL string at line ${line}`);
+          } else {
+            value += String.fromCodePoint(cp);
+          }
+          i += 2 + digits;
+          continue;
+        }
+        if (next === "n") value += "\n";
+        else if (next === "t") value += "\t";
+        else if (next === "r") value += "\r";
+        else if (next === "\\" || next === '"') value += next;
+        else errors.push(`invalid escape in HCL string at line ${line}`);
         i += 2;
         continue;
       }
       if (ch === '"') {
         i++; // consume closing "
+        closed = true;
         break;
       }
       if ((ch === "$" || ch === "%") && source[i + 1] === ch && source[i + 2] === "{") {
@@ -881,6 +911,7 @@ export function scanHcl(source) {
       value += ch;
       i++;
     }
+    if (!closed) errors.push(`unterminated HCL string at line ${startLine}`);
     emit({ type: hasInterpolation ? "template" : "string", value, line: startLine }, inInterp);
   }
 
@@ -899,7 +930,7 @@ export function scanHcl(source) {
       }
       let rawLine = source.slice(lineStart, lineEnd);
       if (rawLine.endsWith("\r")) rawLine = rawLine.slice(0, -1);
-      const candidate = indented ? rawLine.trimStart() : rawLine;
+      const candidate = indented ? rawLine.replace(/^[ \t]*/u, "") : rawLine;
       if (candidate === marker) {
         i = lineEnd < n ? lineEnd + 1 : lineEnd;
         if (lineEnd < n) line++;
@@ -928,6 +959,7 @@ export function scanHcl(source) {
       i = lineEnd < n ? lineEnd + 1 : lineEnd;
       if (lineEnd < n) line++;
     }
+    errors.push(`unterminated HCL heredoc at line ${startLine}`);
     emit({ type: "template", value: "", line: startLine }, inInterp);
   }
 
@@ -949,15 +981,19 @@ export function scanHcl(source) {
         continue;
       }
       if (ch === "/" && source[i + 1] === "*") {
+        const startLine = line;
         i += 2;
+        let closed = false;
         while (i < n) {
           if (source[i] === "\n") line++;
           if (source[i] === "*" && source[i + 1] === "/") {
             i += 2;
+            closed = true;
             break;
           }
           i++;
         }
+        if (!closed) errors.push(`unterminated HCL block comment at line ${startLine}`);
         continue;
       }
       if (ch === '"') {
@@ -972,9 +1008,15 @@ export function scanHcl(source) {
           j++;
         }
         const mStart = j;
-        if (j < n && isHclIdentStart(source[j])) {
-          j++;
-          while (j < n && isHclIdentPart(source[j])) j++;
+        const first = source.codePointAt(j);
+        if (first !== undefined && isHclIdentStart(String.fromCodePoint(first))) {
+          j += first > 0xffff ? 2 : 1;
+          while (j < n) {
+            const cp = source.codePointAt(j);
+            const char = String.fromCodePoint(cp);
+            if (!isHclIdentPart(char)) break;
+            j += cp > 0xffff ? 2 : 1;
+          }
           const marker = source.slice(mStart, j);
           if ((source[j] === "\r" && source[j + 1] === "\n") || source[j] === "\n") {
             i = j;
@@ -982,6 +1024,9 @@ export function scanHcl(source) {
             continue;
           }
         }
+        errors.push(`invalid HCL heredoc marker at line ${line}`);
+        i += 2;
+        continue;
       }
       if (inInterp && ch === "}") {
         if (interpBraceDepth === 0) {
@@ -999,10 +1044,14 @@ export function scanHcl(source) {
         i++;
         continue;
       }
-      if (isHclIdentStart(ch)) {
+      if (isHclIdentStart(String.fromCodePoint(source.codePointAt(i)))) {
         const start = i;
-        i++;
-        while (i < n && isHclIdentPart(source[i])) i++;
+        i += source.codePointAt(i) > 0xffff ? 2 : 1;
+        while (i < n) {
+          const cp = source.codePointAt(i);
+          if (!isHclIdentPart(String.fromCodePoint(cp))) break;
+          i += cp > 0xffff ? 2 : 1;
+        }
         emit({ type: "ident", value: source.slice(start, i), line }, inInterp);
         continue;
       }
@@ -1015,10 +1064,11 @@ export function scanHcl(source) {
       emit({ type: "punct", value: ch, line }, inInterp);
       i++;
     }
+    if (inInterp) errors.push(`unterminated HCL interpolation at line ${line}`);
   }
 
   scanExpressionMode(false);
-  return { codeTokens, exprTokens };
+  return { codeTokens, exprTokens, errors };
 }
 
 function findMatchingBrace(tokens, openIdx) {
@@ -1258,9 +1308,9 @@ function providerPrefixFromResourceType(typeName) {
  * provider block is strictly `registry.opentofu.org/takos-inc/edge`.
  */
 export function validateLockfileContent(lockContent) {
-  const { codeTokens } = scanHcl(lockContent);
+  const { codeTokens, errors: lexErrors } = scanHcl(lockContent);
   const providers = [];
-  const errors = [];
+  const errors = [...lexErrors];
   let i = 0;
   while (i < codeTokens.length) {
     const tok = codeTokens[i];
@@ -1402,7 +1452,8 @@ export function analyzeTfFiles(moduleDir, realRootDir = null) {
       const relFile = relPrefix ? `${relPrefix}/${fileName}` : fileName;
       const abs = path.join(dir, fileName);
       const source = readFileSync(abs, "utf8");
-      const { codeTokens, exprTokens } = scanHcl(source);
+      const { codeTokens, exprTokens, errors: lexErrors } = scanHcl(source);
+      for (const error of lexErrors) securityErrors.push(`${relFile}: ${error}`);
       parsedFiles.push({ relFile, codeTokens, exprTokens });
 
       let i = 0;
@@ -1441,6 +1492,41 @@ export function analyzeTfFiles(moduleDir, realRootDir = null) {
     }
 
     const localModuleSources = [];
+
+    function inspectProviderBackedBlock(
+      tokens,
+      kindTok,
+      typeTok,
+      nameTok,
+      openIdx,
+      closeIdx,
+      relFile,
+    ) {
+      const explicitProvider = getDirectProviderRefAttr(tokens, openIdx + 1, closeIdx);
+      const providerLocalName = explicitProvider.present
+        ? explicitProvider.name
+        : providerPrefixFromResourceType(typeTok.value);
+      if (!providerLocalName || !allowedEdgeProviderNames.has(providerLocalName)) {
+        securityErrors.push(
+          relFile + ":" + kindTok.line + ": " + kindTok.value + " \"" + typeTok.value +
+          "\".\"" + nameTok.value + "\" uses disallowed provider \"" +
+          (providerLocalName ?? "<dynamic>") + "\" (only \"" + ALLOWED_OPENTOFU_PROVIDER + "\" is allowed)",
+        );
+      }
+      if (kindTok.value === "resource" && ROTATABLE_EDGE_RESOURCES.has(typeTok.value)) {
+        rotatableResources.push({
+          file: relFile,
+          line: kindTok.line,
+          type: typeTok.value,
+          name: nameTok.value,
+          hasCreateBeforeDestroy: resourceHasCreateBeforeDestroy(
+            tokens,
+            openIdx + 1,
+            closeIdx,
+          ),
+        });
+      }
+    }
 
     // Pass 2: inspect outputs, variables, providers, resources, data/ephemeral blocks, modules, volatile calls
     for (const { relFile, codeTokens, exprTokens } of parsedFiles) {
@@ -1540,32 +1626,74 @@ export function analyzeTfFiles(moduleDir, realRootDir = null) {
           ) {
             const closeIdx = findMatchingBrace(codeTokens, i + 3);
             if (closeIdx !== -1) {
-              const explicitProvider = getDirectProviderRefAttr(codeTokens, i + 4, closeIdx);
-              const providerLocalName = explicitProvider.present
-                ? explicitProvider.name
-                : providerPrefixFromResourceType(typeTok.value);
-              if (!providerLocalName || !allowedEdgeProviderNames.has(providerLocalName)) {
-                securityErrors.push(
-                  `${relFile}:${tok.line}: ${tok.value} "${typeTok.value}"."${nameTok.value}" uses disallowed provider "${providerLocalName ?? "<dynamic>"}" (only "${ALLOWED_OPENTOFU_PROVIDER}" is allowed)`,
-                );
-              }
-              if (tok.value === "resource" && ROTATABLE_EDGE_RESOURCES.has(typeTok.value)) {
-                rotatableResources.push({
-                  file: relFile,
-                  line: tok.line,
-                  type: typeTok.value,
-                  name: nameTok.value,
-                  hasCreateBeforeDestroy: resourceHasCreateBeforeDestroy(
-                    codeTokens,
-                    i + 4,
-                    closeIdx,
-                  ),
-                });
-              }
+              inspectProviderBackedBlock(
+                codeTokens,
+                tok,
+                typeTok,
+                nameTok,
+                i + 3,
+                closeIdx,
+                relFile,
+              );
               i = closeIdx + 1;
               continue;
             }
           }
+        } else if (tok.type === "ident" && tok.value === "check") {
+          const nameTok = codeTokens[i + 1];
+          const openTok = codeTokens[i + 2];
+          if (!isHclLabelToken(nameTok) || openTok?.type !== "punct" || openTok.value !== "{") {
+            securityErrors.push(relFile + ":" + tok.line + ": malformed check block");
+            i++;
+            continue;
+          }
+          const closeIdx = findMatchingBrace(codeTokens, i + 2);
+          if (closeIdx === -1) {
+            securityErrors.push(relFile + ":" + tok.line + ": unterminated check block");
+            i++;
+            continue;
+          }
+          let j = i + 3;
+          while (j < closeIdx) {
+            const child = codeTokens[j];
+            if (child.type === "ident" && child.value === "data") {
+              const typeTok = codeTokens[j + 1];
+              const dataNameTok = codeTokens[j + 2];
+              const dataOpen = codeTokens[j + 3];
+              if (
+                isHclLabelToken(typeTok) &&
+                isHclLabelToken(dataNameTok) &&
+                dataOpen?.type === "punct" &&
+                dataOpen.value === "{"
+              ) {
+                const dataClose = findMatchingBrace(codeTokens, j + 3);
+                if (dataClose !== -1 && dataClose < closeIdx) {
+                  inspectProviderBackedBlock(
+                    codeTokens,
+                    child,
+                    typeTok,
+                    dataNameTok,
+                    j + 3,
+                    dataClose,
+                    relFile,
+                  );
+                  j = dataClose + 1;
+                  continue;
+                }
+              }
+              securityErrors.push(relFile + ":" + child.line + ": malformed check-scoped data block");
+            }
+            if (child.type === "punct" && child.value === "{") {
+              const childClose = findMatchingBrace(codeTokens, j);
+              if (childClose !== -1 && childClose < closeIdx) {
+                j = childClose + 1;
+                continue;
+              }
+            }
+            j++;
+          }
+          i = closeIdx + 1;
+          continue;
         } else if (tok.type === "ident" && tok.value === "module") {
           const nameTok = codeTokens[i + 1];
           const openTok = codeTokens[i + 2];
